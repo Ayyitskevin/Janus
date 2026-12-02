@@ -178,8 +178,12 @@ counts, even after a malformed seat another writer stored. A ruling with no seat
 user's own. Janus still cannot tell a person at a terminal from an agent that
 runs as the same user without declaring a seat; attribution names the account
 that wrote the row, not who decided. Export v1 marks every approved or refused
-ruling `human_ruling` and carries the seat only in `actor`; an export that types
-relayed rulings explicitly is a separate format change.
+ruling `human_ruling` and carries the seat only in `actor`, and v1 cannot
+change. `janus export --format v2` types a ruling relayed by a seat
+`relayed_ruling`, and `verify-export` refuses a v2 export that types it
+otherwise, even with recomputed digests. v1 stays the default until consumers
+accept v2, so a consumer that reads v1 must still treat a seat in `actor` as
+relayed ([export v2](spec/export-v2.md)).
 
 **Silent wrong supersession.** `superseded` is the only terminal state settable
 by someone who is neither raiser nor ruler, so it is the easiest to get wrong or
