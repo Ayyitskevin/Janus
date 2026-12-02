@@ -409,6 +409,13 @@ evidence about the recorded bytes and does not apply to the new ones. This is th
 one lesson the fleet has already paid for: an approval that names an artifact
 loosely can be replayed against a different artifact.
 
+`decide` reads a bound artifact once. The digest it compares with the binding
+is the digest it records, and if the artifact changes before the ruling is
+written the ruling is refused and the gate stays open. To rule only on the
+exact bytes you reviewed, pass `--expect-sha256 <digest>` (for a file, the
+digest `sha256sum` prints); a matching digest also confirms bytes that changed
+since the gate was raised. A git binding resolves only to a full commit id.
+
 **`delivery` is evidence on a second axis.** A post-ruling check may report that
 the approved effect landed. It does not mutate the ruling, prove causality, name
 the post-action bytes unless its stored command explicitly checks them, or grant
