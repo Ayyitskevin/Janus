@@ -124,13 +124,21 @@ def git_commit_sha(repo: str | Path, rev: str) -> str:
     answer must also be a full hex object id, so nothing else is ever bound.
     """
     repo = Path(repo).expanduser()
-    p = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
-         "--end-of-options", f"{rev}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+             "--end-of-options", f"{rev}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise JanusError(f"cannot bind: git did not answer within 30s in {repo}") from e
+    except OSError as e:
+        # A missing git reached the caller as a FileNotFoundError traceback
+        # (independent review L4); `show` must read CANNOT VERIFY instead.
+        detail = e.strerror or type(e).__name__
+        raise JanusError(f"cannot bind: could not run git ({detail})") from e
     sha = p.stdout.strip()
     if p.returncode != 0 or not _GIT_OBJECT_ID.fullmatch(sha):
         raise JanusError(f"cannot bind: git could not resolve {rev!r} to a commit in {repo}")

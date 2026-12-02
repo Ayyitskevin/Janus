@@ -245,3 +245,24 @@ def test_core_records_no_ruling_on_a_binding_of_unknown_kind(bound):
     with pytest.raises(JanusError, match="cannot read the artifact"):
         core.close_gate(conn, gid, state="approved", reason="r", actor="tester")
     assert core.get_gate(conn, gid)["state"] == "open"
+
+
+def test_a_missing_git_is_a_refusal_not_a_traceback(repo, tmp_path, monkeypatch):
+    b = core.resolve_binding("git", f"{repo}@HEAD")
+    empty = tmp_path / "no-tools"
+    empty.mkdir()
+    monkeypatch.setenv("PATH", str(empty))
+
+    with pytest.raises(JanusError, match="could not run git"):
+        core.resolve_binding("git", f"{repo}@HEAD")
+    ok, sentence = core.verify_binding("git", b.locator, b.sha256)
+    assert ok is None and "CANNOT VERIFY" in sentence
+
+
+def test_a_hung_git_is_a_refusal_not_a_traceback(repo, monkeypatch):
+    def hang(argv, **kwargs):
+        raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+
+    monkeypatch.setattr(core.subprocess, "run", hang)
+    with pytest.raises(JanusError, match="did not answer within 30s"):
+        core.resolve_binding("git", f"{repo}@HEAD")
