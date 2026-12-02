@@ -625,6 +625,10 @@ def _connect_existing_path(path: Path) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        # A REPLACE that deletes a conflicting row fires DELETE triggers only
+        # with recursive triggers on; 0007 also refuses the conflicting insert
+        # itself, for writers that do not set this.
+        conn.execute("PRAGMA recursive_triggers = ON")
         conn.execute("PRAGMA journal_mode = WAL")
         migrate(conn)
     except JanusError:
@@ -682,14 +686,100 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
                     "Migrations are forward-only; add a new one."
                 )
             continue
-        conn.executescript(sql)
-        conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (?,?,?)",
-            (version, now(), digest),
+        # One transaction per migration: its statements and its history row
+        # commit together or not at all. executescript() autocommits each
+        # statement of a script that does not open its own transaction, so a
+        # crash part-way through left half a schema and no history row, and
+        # every later open failed on "already exists". 0006 and later open
+        # the transaction themselves; the migrator opens it for the others and
+        # always closes it.
+        opens_own = _OPENS_TRANSACTION.search(sql) is not None
+        script = (
+            ("" if opens_own else "BEGIN IMMEDIATE;\n")
+            + sql
+            + "\n;\nINSERT INTO schema_migrations (version, applied_at, checksum)"
+            + f" VALUES ({_sql_text(version)}, {_sql_text(now())}, {_sql_text(digest)});"
+            + "\nCOMMIT;"
         )
-        conn.commit()
+        try:
+            conn.executescript(script)
+        except sqlite3.Error:
+            if conn.in_transaction:
+                conn.rollback()
+            # Another process may have applied this migration between our read
+            # and our write lock. Its row, with the same checksum, is success.
+            row = conn.execute(
+                "SELECT checksum FROM schema_migrations WHERE version = ?", (version,)
+            ).fetchone()
+            if row is not None and row["checksum"] == digest:
+                continue
+            raise
         run.append(version)
     return run
+
+
+# A trigger statement as the packaged migrations write it: CREATE TRIGGER
+# through the END that closes its body. Janus's trigger bodies hold no nested
+# END, so the first one closes the statement.
+_TRIGGER_STATEMENT = re.compile(
+    r"CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\b.*?\bEND\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _normalized_sql(sql: str) -> str:
+    without_comments = re.sub(r"--[^\n]*", " ", sql)
+    return " ".join(without_comments.split()).rstrip(";").strip()
+
+
+def expected_triggers() -> dict[str, str]:
+    """Every trigger the packaged migrations create, by name, as normalized SQL."""
+    found: dict[str, str] = {}
+    for f in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        for match in _TRIGGER_STATEMENT.finditer(f.read_text()):
+            found[match.group(1)] = _normalized_sql(match.group(0))
+    return found
+
+
+def trigger_findings(conn: sqlite3.Connection) -> list[str]:
+    """Differences between the ledger's triggers and the packaged migrations'.
+
+    The refusals that make the ledger append-only are triggers; a dropped or
+    rewritten one leaves every row writable while the rest of the ledger looks
+    healthy. Only migrations this ledger has applied are expected.
+    """
+    applied = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
+    expected: dict[str, str] = {}
+    for f in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        if f.stem in applied:
+            for match in _TRIGGER_STATEMENT.finditer(f.read_text()):
+                expected[match.group(1)] = _normalized_sql(match.group(0))
+    present = {
+        r["name"]: _normalized_sql(r["sql"] or "")
+        for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+    }
+    findings = [f"trigger {name} is missing" for name in sorted(set(expected) - set(present))]
+    findings += [
+        f"trigger {name} differs from its migration"
+        for name in sorted(set(expected) & set(present))
+        if expected[name] != present[name]
+    ]
+    findings += [
+        f"trigger {name} is not created by any applied migration"
+        for name in sorted(set(present) - set(expected))
+    ]
+    return findings
+
+
+# A migration that opens its own transaction says so on a line of its own
+# (0006 onward). Trigger bodies use "BEGIN SELECT ..." or "BEGIN" followed by
+# statements, never "BEGIN IMMEDIATE;".
+_OPENS_TRANSACTION = re.compile(r"(?im)^\s*BEGIN\s+IMMEDIATE\s*;")
+
+
+def _sql_text(value: str) -> str:
+    """A SQL string literal for a value the migrator itself produced."""
+    return "'" + value.replace("'", "''") + "'"
 
 
 def audit(conn: sqlite3.Connection, actor: str, verb: str,

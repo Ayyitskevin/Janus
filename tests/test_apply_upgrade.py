@@ -107,14 +107,21 @@ def _committed_copy(root: Path) -> tuple[Path, str, str]:
     _run("git", "init", "-q", cwd=repo)
     _run("git", "config", "user.name", "Janus rollout test", cwd=repo)
     _run("git", "config", "user.email", "janus-rollout@example.invalid", cwd=repo)
-    newest = repo / "src/janus/migrations/0006_raise_request_id.sql"
-    newest_bytes = newest.read_bytes()
-    newest.unlink()
+    # The rollback predates migration 0006, so it packages none of 0006 and
+    # the migrations after it; the candidate packages all of them.
+    newer = sorted(
+        path for path in (repo / "src/janus/migrations").glob("*.sql")
+        if path.stem >= "0006_raise_request_id"
+    )
+    newer_bytes = {path: path.read_bytes() for path in newer}
+    for path in newer:
+        path.unlink()
     _run("git", "add", ".", cwd=repo)
     _run("git", "commit", "-qm", "rollback fixture", cwd=repo)
     rollback = _run("git", "rev-parse", "HEAD", cwd=repo).stdout.strip()
-    newest.write_bytes(newest_bytes)
-    _run("git", "add", str(newest.relative_to(repo)), cwd=repo)
+    for path, data in newer_bytes.items():
+        path.write_bytes(data)
+        _run("git", "add", str(path.relative_to(repo)), cwd=repo)
     _run("git", "commit", "-qm", "candidate fixture", cwd=repo)
     candidate = _run("git", "rev-parse", "HEAD", cwd=repo).stdout.strip()
     return repo, rollback, candidate
@@ -1473,7 +1480,7 @@ def test_recovery_after_migration_restores_code_but_never_the_database(
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-    assert migrations_before_recovery[-1] == "0006_raise_request_id"
+    assert migrations_before_recovery[-1] == "0007_insert_conflicts_refused"
 
     plan = apply_upgrade.inspect_recovery(
         install_root=case["install_root"],
@@ -1622,6 +1629,7 @@ def test_end_to_end_rollout_activates_exact_candidate_and_retains_rollback(
         "0004_decision_learning_events",
         "0005_shadow_predictions",
         "0006_raise_request_id",
+        "0007_insert_conflicts_refused",
     ]
     assert Path(receipt["rollback"]["code_environment"]).is_dir()
     assert Path(receipt["rollback"]["database_backup"]).is_file()
