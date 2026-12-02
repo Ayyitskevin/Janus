@@ -30,10 +30,11 @@ therefore needs a new schema version.
 | `semantics` | four entries | the same four plus `"relayed_rulings": "not_human_labels"` |
 | `terminal_event.type` | `human_ruling`, `non_ruling_closure` | `human_ruling`, `relayed_ruling`, `non_ruling_closure` |
 
-An `approved` or `refused` terminal event is `relayed_ruling` when Janus's
-`core.relaying_seat(actor)` names a seat: the text after the last `+` in
-`actor` is a seat label (`^[a-z0-9][a-z0-9._-]{0,31}$`). Otherwise it is
-`human_ruling`, which still means only that no seat was declared. Attribution
+An `approved` or `refused` terminal event is `relayed_ruling` when its `actor`
+contains a `+` (`core.relaying_seat(actor)` is not null): the ruling was
+recorded under a seat. Any `+` counts, even when the text after it is not a
+valid seat label, because Janus never writes such an actor itself. Otherwise
+it is `human_ruling`, which still means only that no seat was declared. Attribution
 names the OS account that wrote the row, not the person who decided.
 `expired`, `withdrawn` and `superseded` remain `non_ruling_closure`, whoever
 closed the gate.
