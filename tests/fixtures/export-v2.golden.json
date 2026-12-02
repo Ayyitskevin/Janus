@@ -1,0 +1,262 @@
+{
+  "schema": "janus.export.v2",
+  "document": {
+    "schema": "janus.gates.v2",
+    "source": {
+      "module": "janus",
+      "migrations": [
+        {
+          "version": "0001_example",
+          "checksum": "0000000000000000000000000000000000000000000000000000000000000000"
+        }
+      ]
+    },
+    "selection": {"gate_id": null},
+    "semantics": {
+      "rulings": "evidence_not_authority",
+      "binding_verification": "not_performed",
+      "stored_checks": "not_executed",
+      "missing_binding_evidence": "invalid_record",
+      "relayed_rulings": "not_human_labels"
+    },
+    "vocabulary": {
+      "gate_states": [
+        {"word": "open", "terminal": false, "human_ruled": false},
+        {"word": "approved", "terminal": true, "human_ruled": true},
+        {"word": "refused", "terminal": true, "human_ruled": true},
+        {"word": "expired", "terminal": true, "human_ruled": false},
+        {"word": "withdrawn", "terminal": true, "human_ruled": false},
+        {"word": "superseded", "terminal": true, "human_ruled": false}
+      ],
+      "gate_kinds": ["irreversible", "authority", "taste", "resource"],
+      "binding_kinds": ["file", "git", "text"]
+    },
+    "records": [
+      {
+        "record": {
+          "schema": "janus.gate.v2",
+          "id": "g00000000001",
+          "state": "approved",
+          "question": "Ship the example candidate?",
+          "kind": "authority",
+          "raised_at": "2026-08-29T12:00:00Z",
+          "raised_by": "operator+reviewer",
+          "decay": "the candidate diverges",
+          "consumer": "example: independently re-verify before acting",
+          "horizon": null,
+          "cites": null,
+          "binding": {
+            "kind": "file",
+            "locator": "/example/candidate",
+            "raised_sha256": "1111111111111111111111111111111111111111111111111111111111111111"
+          },
+          "terminal_event": {
+            "state": "approved",
+            "type": "human_ruling",
+            "at": "2026-08-29T12:05:00Z",
+            "actor": "operator",
+            "reason": "the exact bytes passed review",
+            "option_id": "ship",
+            "binding_evidence": {
+              "status": "recorded",
+              "sha256": "2222222222222222222222222222222222222222222222222222222222222222"
+            }
+          },
+          "options": [
+            {
+              "option_id": "ship",
+              "position": 0,
+              "label": "Ship",
+              "detail": null,
+              "recommended": true
+            }
+          ],
+          "checks": {
+            "decay": {
+              "original": "test -f /example/candidate",
+              "effective": "test -s /example/candidate"
+            },
+            "delivery": {"original": null, "effective": null},
+            "revisions": [
+              {
+                "id": 1,
+                "kind": "decay",
+                "command": "test -s /example/candidate",
+                "at": "2026-08-29T12:02:00Z",
+                "revised_by": "operator+reviewer",
+                "reason": "the original measured existence, not non-empty content"
+              }
+            ]
+          },
+          "observations": [
+            {
+              "id": 1,
+              "at": "2026-08-29T12:03:00Z",
+              "kind": "decay",
+              "command": "test -s /example/candidate",
+              "exit_code": 1,
+              "note": "not yet"
+            }
+          ],
+          "audit_events": [
+            {
+              "id": 1,
+              "at": "2026-08-29T12:00:00Z",
+              "actor": "operator+reviewer",
+              "verb": "raise",
+              "detail": "Ship the example candidate?"
+            },
+            {
+              "id": 2,
+              "at": "2026-08-29T12:05:00Z",
+              "actor": "operator",
+              "verb": "approved",
+              "detail": "the exact bytes passed review"
+            }
+          ]
+        },
+        "integrity": {
+          "algorithm": "sha256",
+          "canonicalizer": "janus.canonical-json.v1",
+          "record_sha256": "5d0ee7667c5943cf4f72cdaeb086072e2fc2405a6ecc6cf7001149cffd4c1625"
+        }
+      },
+      {
+        "record": {
+          "schema": "janus.gate.v2",
+          "id": "g00000000002",
+          "state": "approved",
+          "question": "Print the example proof now?",
+          "kind": "taste",
+          "raised_at": "2026-08-29T13:00:00Z",
+          "raised_by": "operator+codex",
+          "decay": "the print window closes",
+          "consumer": "example: independently re-verify before acting",
+          "horizon": null,
+          "cites": null,
+          "binding": {
+            "kind": "file",
+            "locator": "/example/proof",
+            "raised_sha256": "3333333333333333333333333333333333333333333333333333333333333333"
+          },
+          "terminal_event": {
+            "state": "approved",
+            "type": "relayed_ruling",
+            "at": "2026-08-29T13:05:00Z",
+            "actor": "operator+codex",
+            "reason": "relayed: hold for the print proof",
+            "option_id": "hold",
+            "binding_evidence": {
+              "status": "recorded",
+              "sha256": "4444444444444444444444444444444444444444444444444444444444444444"
+            }
+          },
+          "options": [
+            {
+              "option_id": "print",
+              "position": 0,
+              "label": "Print",
+              "detail": null,
+              "recommended": true
+            },
+            {
+              "option_id": "hold",
+              "position": 1,
+              "label": "Hold",
+              "detail": "wait for the proof",
+              "recommended": false
+            }
+          ],
+          "checks": {
+            "decay": {
+              "original": "test -f /example/proof",
+              "effective": "test -f /example/proof"
+            },
+            "delivery": {"original": null, "effective": null},
+            "revisions": []
+          },
+          "observations": [],
+          "audit_events": [
+            {
+              "id": 3,
+              "at": "2026-08-29T13:00:00Z",
+              "actor": "operator+codex",
+              "verb": "raise",
+              "detail": "Print the example proof now?"
+            },
+            {
+              "id": 4,
+              "at": "2026-08-29T13:05:00Z",
+              "actor": "operator+codex",
+              "verb": "approved",
+              "detail": "relayed: hold for the print proof"
+            }
+          ]
+        },
+        "integrity": {
+          "algorithm": "sha256",
+          "canonicalizer": "janus.canonical-json.v1",
+          "record_sha256": "2ba189b46912539f35f446793ea2b41f50651fa5fc4537e348a2774d873d9ba1"
+        }
+      },
+      {
+        "record": {
+          "schema": "janus.gate.v2",
+          "id": "g00000000003",
+          "state": "withdrawn",
+          "question": "Archive the example drafts?",
+          "kind": "resource",
+          "raised_at": "2026-08-29T14:00:00Z",
+          "raised_by": "operator+codex",
+          "decay": "the drafts age out",
+          "consumer": "example: independently re-verify before acting",
+          "horizon": null,
+          "cites": null,
+          "binding": null,
+          "terminal_event": {
+            "state": "withdrawn",
+            "type": "non_ruling_closure",
+            "at": "2026-08-29T14:05:00Z",
+            "actor": "operator+codex",
+            "reason": "the request no longer applies",
+            "option_id": null,
+            "binding_evidence": {"status": "not_applicable", "sha256": null}
+          },
+          "options": [],
+          "checks": {
+            "decay": {"original": null, "effective": null},
+            "delivery": {"original": null, "effective": null},
+            "revisions": []
+          },
+          "observations": [],
+          "audit_events": [
+            {
+              "id": 5,
+              "at": "2026-08-29T14:00:00Z",
+              "actor": "operator+codex",
+              "verb": "raise",
+              "detail": "Archive the example drafts?"
+            },
+            {
+              "id": 6,
+              "at": "2026-08-29T14:05:00Z",
+              "actor": "operator+codex",
+              "verb": "withdrawn",
+              "detail": "the request no longer applies"
+            }
+          ]
+        },
+        "integrity": {
+          "algorithm": "sha256",
+          "canonicalizer": "janus.canonical-json.v1",
+          "record_sha256": "7541aface65d4b61442f6fad6247f10db7fac0a3bb3b3ea497fd223466eaf707"
+        }
+      }
+    ]
+  },
+  "integrity": {
+    "algorithm": "sha256",
+    "canonicalizer": "janus.canonical-json.v1",
+    "document_sha256": "116987afd61e0838c4cc2fa65e0cacde248bc08d6d6dbd59d69d1119691aa3bd"
+  }
+}

@@ -30,6 +30,7 @@ janus check <id>           # preview one stored command, confirm, then observe
 janus stats                # the dated scorecard: is anyone actually using this
 janus export [<id>]        # stable, digest-verified evidence (never authority)
 janus export --request-id ID  # recover one gate from its saved raise request
+janus export --format v2   # opt in: type rulings relayed by a seat as relayed
 janus verify-export FILE   # verify an export offline; use - to read from stdin
 janus revise-check <id> --kind delivery --command "..." --reason "..."
 janus context <id> --project janus --action-class merge --environment test \
@@ -75,6 +76,13 @@ migration, runs no check, and does not inspect live bindings. The exact format
 and cross-language conformance vector are in [the export v1
 specification](docs/spec/export-v1.md). Verifying an export proves content
 identity only; it does not turn a ruling into permission to act.
+
+v1 types every approved or refused ruling `human_ruling`, including a ruling
+relayed by a seat, which it shows only in `actor`. `janus export --format v2`
+types that ruling `relayed_ruling` instead. v2 is otherwise v1 under new schema
+IDs, plus one semantics entry. `verify-export` accepts both and refuses a v2
+export whose type disagrees with its actor. v1 stays the default until
+consumers accept v2. See [the export v2 specification](docs/spec/export-v2.md).
 
 A conductor handing off one decision can send its publication receipt through a
 trusted channel independent of the decision file. The reviewer can verify both

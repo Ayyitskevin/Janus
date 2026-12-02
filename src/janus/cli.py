@@ -340,7 +340,8 @@ def _publication_receipt(artifact: bytes) -> bytes:
 
 
 def _export_to_file(
-    output: str, db_path: Path | None, gate: str | None, request: str | None, *, receipt_json: bool
+    output: str, db_path: Path | None, gate: str | None, request: str | None, *,
+    receipt_json: bool, export_format: str,
 ) -> bytes | None:
     parent, name = os.path.split(output)
     if name in ("", ".", ".."):
@@ -356,7 +357,9 @@ def _export_to_file(
         if not os.path.samestat(os.fstat(directory), resolved.stat()):
             raise JanusError("cannot export: output directory changed during validation")
         _check_export_target(directory, name, ledger)
-        artifact = stable_export.export_gates(ledger, gate, request_id=request)
+        artifact = stable_export.export_gates(
+            ledger, gate, request_id=request, format=export_format
+        )
         receipt = _publication_receipt(artifact) if receipt_json else None
         _publish_export(directory, name, artifact, ledger)
         return receipt
@@ -376,13 +379,17 @@ def cmd_export(a, _conn=None) -> int:
     outputs = a.outputs or []
     if len(outputs) > 1:
         raise JanusError("supply --output only once")
+    formats = a.formats or []
+    if len(formats) > 1:
+        raise JanusError("supply --format only once")
+    export_format = formats[0] if formats else "v1"
     file_output = bool(outputs) and outputs[0] != "-"
     if a.receipt_json and (not file_output or (a.gate_id is None and request_id is None)):
         raise JanusError("--receipt-json requires one gate or request ID and --output FILE")
     try:
         if file_output:
             receipt = _export_to_file(outputs[0], a.db, a.gate_id, request_id,
-                                      receipt_json=a.receipt_json)
+                                      receipt_json=a.receipt_json, export_format=export_format)
             if receipt is not None:
                 try:
                     # Write once without Python buffering so a full or closed pipe
@@ -394,7 +401,9 @@ def cmd_export(a, _conn=None) -> int:
                 except (OSError, ValueError) as exc:
                     raise JanusError(f"file published, but receipt delivery failed: {exc}") from exc
             return 0
-        artifact = stable_export.export_gates(a.db, a.gate_id, request_id=request_id)
+        artifact = stable_export.export_gates(
+            a.db, a.gate_id, request_id=request_id, format=export_format
+        )
     except (JanusError, OSError) as exc:
         # Both storage checks and publication errors can include an untrusted path.
         if isinstance(exc, JanusError) and str(exc).isprintable():
@@ -416,8 +425,15 @@ def _human_export_receipt(receipt: dict) -> str:
         lines.extend([
             f"Question: {ascii(decision['question'])}",
             f"State: {decision['state']}",
-            f"Consumer: {ascii(decision['consumer'])}",
         ])
+        # Only a v2 receipt has the type; the verifier admitted only its vocabulary.
+        event_type = decision.get("terminal_event_type")
+        if event_type == "relayed_ruling":
+            lines.append("Terminal event: relayed_ruling (relayed by a seat: Janus cannot "
+                         "tell whether a human made this ruling; not a human label)")
+        elif event_type is not None:
+            lines.append(f"Terminal event: {event_type}")
+        lines.append(f"Consumer: {ascii(decision['consumer'])}")
         option = decision["selected_option"]
         if option is not None:
             lines.append(f"Selected option: {ascii(option['id'])} {ascii(option['label'])}")
@@ -1428,6 +1444,10 @@ def build_parser() -> argparse.ArgumentParser:
     ex.add_argument("--receipt-json", action="store_true",
                     help="after publishing one decision to FILE, print its gate ID and "
                          "canonical document SHA-256 as JSON")
+    ex.add_argument("--format", dest="formats", action="append",
+                    choices=stable_export.FORMATS,
+                    help="export format (default: v1); v2 types a ruling relayed by a "
+                         "seat as relayed_ruling, never human_ruling")
     ex.epilog = "Omit both selectors to export the complete ledger."
     ex.set_defaults(fn=cmd_export)
 

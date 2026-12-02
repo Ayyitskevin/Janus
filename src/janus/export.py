@@ -14,6 +14,7 @@ import sqlite3
 from collections import defaultdict
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -31,6 +32,31 @@ SEMANTICS = {
     "stored_checks": "not_executed",
     "missing_binding_evidence": "invalid_record",
 }
+
+# Export v2 (docs/spec/export-v2.md) is v1 with its own schema ids, one more
+# semantics entry, and a ruling relayed by a seat typed `relayed_ruling`
+# instead of `human_ruling` (independent review H2). v1 never changes.
+ENVELOPE_SCHEMA_V2 = "janus.export.v2"
+DOCUMENT_SCHEMA_V2 = "janus.gates.v2"
+RECORD_SCHEMA_V2 = "janus.gate.v2"
+SEMANTICS_V2 = {**SEMANTICS, "relayed_rulings": "not_human_labels"}
+
+
+@dataclass(frozen=True)
+class _Format:
+    envelope_schema: str
+    document_schema: str
+    record_schema: str
+    semantics: dict[str, str]
+    types_relayed_rulings: bool
+
+
+_FORMATS = {
+    "v1": _Format(ENVELOPE_SCHEMA, DOCUMENT_SCHEMA, RECORD_SCHEMA, SEMANTICS, False),
+    "v2": _Format(ENVELOPE_SCHEMA_V2, DOCUMENT_SCHEMA_V2, RECORD_SCHEMA_V2, SEMANTICS_V2, True),
+}
+FORMATS = tuple(_FORMATS)
+_FORMAT_BY_ENVELOPE = {fmt.envelope_schema: fmt for fmt in _FORMATS.values()}
 
 STATE_VOCABULARY = (
     {"word": "open", "terminal": False, "human_ruled": False},
@@ -119,8 +145,25 @@ def _effective_check(
     return matching[-1]["command"] if matching else original
 
 
+def _event_type(fmt: _Format, *, human_ruled: bool, actor: Any) -> str:
+    """The terminal event type a state and, in v2, its recorded actor imply.
+
+    v2 types a ruling whose actor names a relaying seat (`core.relaying_seat`)
+    `relayed_ruling`: Janus cannot tell whether a human made it. v1 cannot.
+    """
+    if not human_ruled:
+        return "non_ruling_closure"
+    if (
+        fmt.types_relayed_rulings
+        and isinstance(actor, str)
+        and core.relaying_seat(actor) is not None
+    ):
+        return "relayed_ruling"
+    return "human_ruling"
+
+
 def _terminal_event(
-    row: dict[str, Any] | None, *, gate_is_bound: bool
+    row: dict[str, Any] | None, *, gate_is_bound: bool, fmt: _Format
 ) -> dict[str, Any] | None:
     if row is None:
         return None
@@ -141,7 +184,7 @@ def _terminal_event(
         bound_sha256 = None
     return {
         "state": state,
-        "type": "human_ruling" if human_ruled else "non_ruling_closure",
+        "type": _event_type(fmt, human_ruled=human_ruled, actor=row["ruled_by"]),
         "at": row["ruled_at"],
         "actor": row["ruled_by"],
         "reason": row["reason"],
@@ -157,6 +200,7 @@ def _record(
     observations: list[dict[str, Any]],
     revisions: list[dict[str, Any]],
     audit_events: list[dict[str, Any]],
+    fmt: _Format,
 ) -> dict[str, Any]:
     state = ruling["state"] if ruling else "open"
     if state not in _STATE_BY_WORD:
@@ -167,7 +211,7 @@ def _record(
         raise JanusError(f"cannot export: unknown binding kind {gate['binding_kind']!r}")
 
     record = {
-        "schema": RECORD_SCHEMA,
+        "schema": fmt.record_schema,
         "id": gate["id"],
         "state": state,
         "question": gate["question"],
@@ -188,7 +232,7 @@ def _record(
             else None
         ),
         "terminal_event": _terminal_event(
-            ruling, gate_is_bound=gate["binding_kind"] is not None
+            ruling, gate_is_bound=gate["binding_kind"] is not None, fmt=fmt
         ),
         "options": [
             {
@@ -245,7 +289,7 @@ def _record(
             for row in audit_events
         ],
     }
-    _validate_record(record, f"gate {gate['id']}")
+    _validate_record(record, f"gate {gate['id']}", fmt)
     return record
 
 
@@ -315,9 +359,19 @@ def read_snapshot(
 
 
 def export_gates(
-    db_path: Path | None = None, gate_id: str | None = None, *, request_id: str | None = None
+    db_path: Path | None = None,
+    gate_id: str | None = None,
+    *,
+    request_id: str | None = None,
+    format: str = "v1",
 ) -> bytes:
-    """Export gates without changing logical content or creating the main DB."""
+    """Export gates without changing logical content or creating the main DB.
+
+    `format` is `v1` (the default) or `v2`, which types relayed rulings.
+    """
+    fmt = _FORMATS.get(format) if isinstance(format, str) else None
+    if fmt is None:
+        raise JanusError(f"unknown export format {format!r}; choose one of: {', '.join(FORMATS)}")
     if request_id is not None:
         if gate_id is not None:
             raise JanusError("choose either a gate ID or a request ID for export")
@@ -370,6 +424,7 @@ def export_gates(
                 observations.get(gid, []),
                 revisions.get(gid, []),
                 audit_events.get(gid, []),
+                fmt,
             )
             records.append(
                 {
@@ -383,10 +438,10 @@ def export_gates(
             )
 
         document = {
-            "schema": DOCUMENT_SCHEMA,
+            "schema": fmt.document_schema,
             "source": {"module": "janus", "migrations": migrations},
             "selection": {"gate_id": gate_id},
-            "semantics": SEMANTICS,
+            "semantics": fmt.semantics,
             "vocabulary": {
                 "gate_states": list(STATE_VOCABULARY),
                 "gate_kinds": list(core.KINDS),
@@ -395,7 +450,7 @@ def export_gates(
             "records": records,
         }
         envelope = {
-            "schema": ENVELOPE_SCHEMA,
+            "schema": fmt.envelope_schema,
             "document": document,
             "integrity": {
                 "algorithm": "sha256",
@@ -566,6 +621,7 @@ def _validate_terminal_event(
     human_ruled: bool,
     gate_is_bound: bool,
     path: str,
+    fmt: _Format,
 ) -> None:
     if state == "open":
         if value is not None:
@@ -578,7 +634,7 @@ def _validate_terminal_event(
     )
     if event["state"] != state:
         raise JanusError(f"cannot verify export: {path}.state does not match the gate")
-    expected_type = "human_ruling" if human_ruled else "non_ruling_closure"
+    expected_type = _event_type(fmt, human_ruled=human_ruled, actor=event["actor"])
     if event["type"] != expected_type:
         raise JanusError(f"cannot verify export: {path}.type is incompatible")
     _utc_string(event["at"], f"{path}.at")
@@ -601,7 +657,7 @@ def _validate_terminal_event(
         raise JanusError(f"cannot verify export: {path}.binding_evidence.sha256 must be null")
 
 
-def _validate_record(record: dict[str, Any], path: str) -> tuple[str, str]:
+def _validate_record(record: dict[str, Any], path: str, fmt: _Format) -> tuple[str, str]:
     _exact_object(
         record,
         {
@@ -625,8 +681,8 @@ def _validate_record(record: dict[str, Any], path: str) -> tuple[str, str]:
         },
         path,
     )
-    if record["schema"] != RECORD_SCHEMA:
-        raise JanusError(f"cannot verify export: expected record {RECORD_SCHEMA}")
+    if record["schema"] != fmt.record_schema:
+        raise JanusError(f"cannot verify export: expected record {fmt.record_schema}")
     gate_id = record["id"]
     if not isinstance(gate_id, str) or not _GATE_ID_RE.fullmatch(gate_id):
         raise JanusError(f"cannot verify export: {path}.id is incompatible")
@@ -654,6 +710,7 @@ def _validate_record(record: dict[str, Any], path: str) -> tuple[str, str]:
         human_ruled=bool(descriptor["human_ruled"]),
         gate_is_bound=binding is not None,
         path=f"{path}.terminal_event",
+        fmt=fmt,
     )
     options = record["options"]
     if not isinstance(options, list):
@@ -711,8 +768,12 @@ def _verified_envelope(raw: bytes | str) -> dict[str, Any]:
 
 def _validate_envelope(envelope: Any) -> dict[str, Any]:
     envelope = _exact_object(envelope, {"schema", "document", "integrity"}, "envelope")
-    if envelope["schema"] != ENVELOPE_SCHEMA:
-        raise JanusError(f"cannot verify export: expected schema {ENVELOPE_SCHEMA}")
+    schema = envelope["schema"]
+    fmt = _FORMAT_BY_ENVELOPE.get(schema) if isinstance(schema, str) else None
+    if fmt is None:
+        raise JanusError(
+            f"cannot verify export: expected schema {ENVELOPE_SCHEMA} or {ENVELOPE_SCHEMA_V2}"
+        )
     document = _exact_object(
         envelope["document"],
         {"schema", "source", "selection", "semantics", "vocabulary", "records"},
@@ -723,8 +784,9 @@ def _validate_envelope(envelope: Any) -> dict[str, Any]:
         {"algorithm", "canonicalizer", "document_sha256"},
         "envelope.integrity",
     )
-    if document["schema"] != DOCUMENT_SCHEMA:
-        raise JanusError(f"cannot verify export: expected document {DOCUMENT_SCHEMA}")
+    # One version per document: the envelope's schema decides every member's.
+    if document["schema"] != fmt.document_schema:
+        raise JanusError(f"cannot verify export: expected document {fmt.document_schema}")
     if integrity["algorithm"] != "sha256" or integrity["canonicalizer"] != CANONICALIZER:
         raise JanusError("cannot verify export: unsupported document integrity method")
     _sha256_string(integrity["document_sha256"], "envelope.integrity.document_sha256")
@@ -737,7 +799,7 @@ def _validate_envelope(envelope: Any) -> dict[str, Any]:
         not isinstance(selected_gate, str) or not _GATE_ID_RE.fullmatch(selected_gate)
     ):
         raise JanusError("cannot verify export: selected gate id is incompatible")
-    if document["semantics"] != SEMANTICS:
+    if document["semantics"] != fmt.semantics:
         raise JanusError("cannot verify export: authority semantics are incompatible")
     vocabulary = document["vocabulary"]
     expected_vocabulary = {
@@ -771,7 +833,7 @@ def _validate_envelope(envelope: Any) -> dict[str, Any]:
         _sha256_string(record_integrity["record_sha256"], "record integrity digest")
         if record_integrity["record_sha256"] != _sha256(record):
             raise JanusError(f"cannot verify export: record {record.get('id')} digest mismatch")
-        order_key = _validate_record(record, f"record {record.get('id')}")
+        order_key = _validate_record(record, f"record {record.get('id')}", fmt)
         gate_id = order_key[1]
         if gate_id in seen_ids:
             raise JanusError(f"cannot verify export: duplicate gate id {gate_id}")
@@ -870,6 +932,9 @@ def verify_export_receipt(
             "selected_option": selected_option,
             "binding_evidence": event["binding_evidence"]["status"] if event is not None else None,
         }
+        if _FORMAT_BY_ENVELOPE[envelope["schema"]].types_relayed_rulings:
+            # v2 only, so a v1 receipt keeps its exact shape.
+            decision["terminal_event_type"] = event["type"] if event is not None else None
     receipt = {
         "gate_id": gate_id,
         "record_count": len(records),
