@@ -758,11 +758,17 @@ def chronological_evaluation(conn: sqlite3.Connection) -> dict[str, Any]:
     latest_by_gate = {prediction["gate_id"]: prediction for prediction in predictions}
     entries = []
     human_rulings = 0
+    relayed = 0
     approvals = 0
     refusals = 0
     for gate in core.list_gates(conn, state="all"):
         ruling = gate["ruling"]
         if ruling is None or ruling["state"] not in core.RULED_STATES:
+            continue
+        # A ruling a seat relayed is not evidence that a human decided, so it
+        # is never a label (ADR 0006: only attributed human rulings are labels).
+        if not core.is_human_label(ruling):
+            relayed += 1
             continue
         human_rulings += 1
         approvals += ruling["state"] == "approved"
@@ -806,6 +812,7 @@ def chronological_evaluation(conn: sqlite3.Connection) -> dict[str, Any]:
         "policy_sha256": policy_sha256(),
         "canonicalizer": CANONICALIZER,
         "human_rulings": human_rulings,
+        "relayed_rulings_excluded": relayed,
         "human_approvals": approvals,
         "human_refusals": refusals,
         "predictions_recorded": len(predictions),

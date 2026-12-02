@@ -442,7 +442,10 @@ insistent.
   historical pattern cannot widen an explicit human-created envelope. Unknown,
   expired, or drifted scope means abstain.
 - **It never impersonates a person.** Human rulings and machine predictions or
-  verdicts use separate records, identities, and language.
+  verdicts use separate records, identities, and language. A ruling recorded
+  under a seat (`--seat`, `JANUS_SEAT`) was relayed by that seat: Janus says so
+  and never counts it as a human label. Identity is the effective OS user, not
+  `$USER`, and names the account that wrote a row, not who decided.
 - **It never delegates fleet RED classes under current doctrine.** Security,
   money/legal, live-data migration, infrastructure, and public or irreversible
   effects still require the human.

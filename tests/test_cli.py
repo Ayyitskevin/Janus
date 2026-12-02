@@ -59,7 +59,9 @@ def test_decide_and_supersede_json_return_the_closed_gate(tmp_path, capsys):
     out = capsys.readouterr()
     closed = json.loads(out.out)
     assert closed["id"] == gate_id and closed["state"] == "approved"
-    assert "human ruled" in out.err and out.out.count("{") >= 1
+    # Recorded under a seat, so the ruling is relayed, never a human label (H2).
+    assert "relayed by seat tester" in out.err and "human ruled" not in out.err
+    assert out.out.count("{") >= 1
 
     other = json.loads(_raise(db, capsys, "--json").out)["id"]
     rc = cli.main(["--db", str(db), "--seat", "tester", "supersede", other,
