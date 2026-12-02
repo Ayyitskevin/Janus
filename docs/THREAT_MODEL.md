@@ -163,7 +163,12 @@ visible-before-invoked rule above.
 **Approval drift.** A ruling that names an artifact loosely can be replayed
 against different bytes. Mitigated by binding a SHA-256 at ruling time, recorded
 by Janus and enforced by the consumer — never by Janus, which would put it in
-the permission path.
+the permission path. `decide` reads the artifact once and records the digest it
+checked; bytes that change between that check and the write refuse the ruling
+rather than bind bytes nobody checked, and `--expect-sha256` ties the ruling to
+the digest the human reviewed. A git revision must resolve, through
+`rev-parse --verify --end-of-options`, to a full commit id, so an option-like
+revision cannot bind the digest of git's echoed text.
 
 **Unaccountable decision-making.** ADR 0006 permits a progression toward
 delegated machine verdicts, which creates the project's sharpest new threat: a
