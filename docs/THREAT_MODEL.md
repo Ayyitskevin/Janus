@@ -121,7 +121,18 @@ command held locally and becomes effective on the next run. Janus therefore
 does not hold SQLite's global writer lock across an arbitrary shell timeout
 merely to freeze the revision table. A check that hangs is killed and recorded
 as exit `124` rather than escaping as an exception, because an unrecorded check
-is indistinguishable from one never run.
+is indistinguishable from one never run. The same holds on every path once a
+check has started: output is captured as bytes and decoded with replacement, an
+interrupted check is recorded as exit `130`, and a timeout or interrupt kills
+the check's whole process group, not only its shell. Exits `124`, `126`, `127`
+and `130` read as "check broken", never as "not yet".
+
+A check is executable text running as the operator, so it could call Janus.
+Checks run without `JANUS_SEAT` and with `JANUS_READ_ONLY=1`, under which the
+CLI refuses every command that writes to the ledger; a check can read the
+ledger but cannot record a ruling, context or observation through Janus. A
+check that unsets the variable is not stopped: this guards against a check
+writing by accident or through a naive script, not against a hostile one.
 
 *Where this becomes remote code execution.* Everything above holds only while a
 gate can be written solely by a process already running as this user — writing a

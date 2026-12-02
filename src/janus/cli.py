@@ -262,10 +262,7 @@ def cmd_show(a, conn) -> int:
     if g["observations"]:
         print("\n  recent observations:")
         for o in g["observations"]:
-            if o["kind"] == "delivery":
-                verdict = "check passed" if o["exit_code"] == 0 else "not confirmed"
-            else:
-                verdict = "occurred" if o["exit_code"] == 0 else "not yet"
+            verdict = core.check_verdict(o["kind"], o["exit_code"])
             print(f"    {o['at']} {o['kind']}: exit={o['exit_code']} ({verdict})")
     return 0
 
@@ -728,10 +725,7 @@ def cmd_check(a, conn) -> int:
         core.seat_actor(a.seat),
         expected_command=command,
     )
-    if a.kind == "delivery":
-        verdict = "check reported success" if result["exit_code"] == 0 else "not confirmed"
-    else:
-        verdict = "occurred" if result["exit_code"] == 0 else "not yet"
+    verdict = core.check_verdict(a.kind, result["exit_code"])
     print(f"{a.kind} check: exit={result['exit_code']} ({verdict})")
     if result["output"]:
         print(f"  {result['output'].strip()[:180]}")
@@ -753,12 +747,12 @@ def cmd_check(a, conn) -> int:
 # fine — so it sorts above the gate that proved it can wait.
 _DECAY_RANK = {"landed": 0, "broken": 1, "unchecked": 1, "unmeasured": 1, "not yet": 2}
 
-# A check that timed out or could not be found did not measure anything. Both
-# would otherwise land in "not yet", the ONE tier that means "measured, and
-# there is still slack" — turning a broken check into evidence of safety, which
-# is the most expensive possible way to be wrong here. 127 is the shell's
-# "command not found"; 124 is core.TIMEOUT_EXIT.
-_BROKEN_EXITS = (core.TIMEOUT_EXIT, 127)
+# A check that timed out, could not be found or run, or was interrupted did not
+# measure anything. Each would otherwise land in "not yet", the ONE tier that
+# means "measured, and there is still slack" — turning a broken check into
+# evidence of safety, which is the most expensive possible way to be wrong
+# here. core.BROKEN_EXITS names them.
+_BROKEN_EXITS = tuple(core.BROKEN_EXITS)
 
 
 def _decay_evidence(conn, g: dict) -> tuple[str, dict | None]:
@@ -1536,9 +1530,29 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# Commands that only read the ledger. Inside a stored check (core.READ_ONLY_ENV)
+# every other command is refused: a check observes, and must not be able to
+# record a ruling under the operator's name (independent review L2).
+_READ_COMMANDS = frozenset(
+    {"list", "show", "export", "verify-export", "board", "stats", "shadow-report"}
+)
+
+
+def _refuse_writes_inside_a_check(args) -> None:
+    if not os.environ.get(core.READ_ONLY_ENV):
+        return
+    if args.cmd in _READ_COMMANDS and not getattr(args, "check", False):
+        return
+    raise JanusError(
+        f"refusing to run `{args.cmd}` inside a stored check ({core.READ_ONLY_ENV} "
+        "is set). A check observes; it never writes to the ledger."
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
+        _refuse_writes_inside_a_check(args)
         if args.cmd in ("export", "verify-export"):
             return args.fn(args)
         if args.cmd == "list" and args.unmeasured_delivery:

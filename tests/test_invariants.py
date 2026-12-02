@@ -2234,7 +2234,7 @@ def test_revision_after_final_load_cannot_substitute_unseen_command(tmp_path, mo
     unseen = "false # becomes effective only for the next run"
     g = _gate(conn, decay_check=displayed)
 
-    def revise_after_load(command, **_kwargs):
+    def revise_after_load(command, _timeout):
         assert command == displayed
         other = core.connect(db)
         core.revise_check(
@@ -2246,9 +2246,9 @@ def test_revision_after_final_load_cannot_substitute_unseen_command(tmp_path, mo
             "the revision committed after observe loaded the displayed bytes",
         )
         other.close()
-        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        return 0, "", None
 
-    monkeypatch.setattr(core.subprocess, "run", revise_after_load)
+    monkeypatch.setattr(core, "_run_check", revise_after_load)
 
     result = core.observe(
         conn, g, "decay", "tester", expected_command=displayed

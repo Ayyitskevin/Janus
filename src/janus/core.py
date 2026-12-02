@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -1364,6 +1365,44 @@ def effective_check(conn: sqlite3.Connection, gate_id: str, kind: str,
 
 
 TIMEOUT_EXIT = 124
+INTERRUPTED_EXIT = 130
+
+# Exits that mean the check did not measure anything. Read as "not yet" they
+# would turn a broken check into evidence of slack (independent review M3).
+# 126 and 127 are the shell's "found but not executable" and "not found".
+BROKEN_EXITS = {
+    TIMEOUT_EXIT: "timed out",
+    126: "not executable",
+    127: "command not found",
+    INTERRUPTED_EXIT: "interrupted",
+}
+
+# Set in every stored check's environment. A check observes; the CLI refuses
+# every command that writes to the ledger while it is set, so a check cannot
+# record a ruling, an observation or a context through Janus (review L2). The
+# check runs as the operator and could unset it: this keeps a check from
+# writing by accident or by a naive script, not from a determined one.
+READ_ONLY_ENV = "JANUS_READ_ONLY"
+
+
+def _check_environment() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key != "JANUS_SEAT"}
+    env[READ_ONLY_ENV] = "1"
+    return env
+
+
+def _stop_check(process: subprocess.Popen) -> None:
+    """Kill the check's whole process group, not only its shell."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        process.kill()
+    try:
+        process.wait(timeout=5)
+    finally:
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
 
 
 def observe(conn: sqlite3.Connection, gate_id: str, kind: str, actor: str,
@@ -1399,13 +1438,14 @@ def observe(conn: sqlite3.Connection, gate_id: str, kind: str, actor: str,
     # (it is not an OSError, so the handlers around this did not catch it), and
     # it wrote nothing — leaving a hung check indistinguishable from one that
     # was never run. Unknown must never be reachable by accident.
-    try:
-        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                           timeout=timeout)
-        code, note = p.returncode, (p.stdout or p.stderr)[:200]
-    except subprocess.TimeoutExpired:
-        code = TIMEOUT_EXIT
-        note = f"no result in {timeout}s — the check was killed, not answered"
+    #
+    # Once the command has started, every path records it. Output is captured
+    # as bytes and decoded with replacement: a check that printed one non-UTF-8
+    # byte used to run, take its effect, and then fail to decode, so no
+    # observation recorded that it ran (independent review M2). The check runs
+    # in its own process group so a timeout or an interrupt kills everything it
+    # started; killing only `sh` left background children running.
+    code, note, interrupted = _run_check(cmd, timeout)
     conn.execute(
         "INSERT INTO observations (gate_id, at, kind, command, exit_code, note)"
         " VALUES (?,?,?,?,?,?)",
@@ -1413,4 +1453,37 @@ def observe(conn: sqlite3.Connection, gate_id: str, kind: str, actor: str,
     )
     audit(conn, actor, f"observe:{kind}", gate_id, f"exit={code}")
     conn.commit()
+    if interrupted is not None:
+        raise interrupted
     return {"kind": kind, "command": cmd, "exit_code": code, "output": note}
+
+
+def _run_check(command: str, timeout: int) -> tuple[int, str, BaseException | None]:
+    """Run one stored check. Once it has started this returns, never raises.
+
+    Returns the exit status, the first 200 characters of its output, and the
+    exception that interrupted it, if any, for the caller to re-raise after
+    recording the run.
+    """
+    process = subprocess.Popen(
+        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, env=_check_environment(), start_new_session=True,
+    )
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _stop_check(process)
+        return TIMEOUT_EXIT, f"no result in {timeout}s — the check was killed, not answered", None
+    except BaseException as exc:
+        _stop_check(process)
+        return INTERRUPTED_EXIT, "interrupted before it answered — the check was killed", exc
+    return process.returncode, (out or err).decode("utf-8", errors="replace")[:200], None
+
+
+def check_verdict(kind: str, exit_code: int) -> str:
+    """What one observation's exit status says, in the words every reader uses."""
+    if exit_code in BROKEN_EXITS:
+        return f"check broken: {BROKEN_EXITS[exit_code]}"
+    if kind == "delivery":
+        return "check reported success" if exit_code == 0 else "not confirmed"
+    return "occurred" if exit_code == 0 else "not yet"
