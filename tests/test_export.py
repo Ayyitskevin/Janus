@@ -443,6 +443,94 @@ def test_recomputed_exports_cannot_break_option_relationships(
         stable_export.verify_export(json.dumps(envelope))
 
 
+# The tests below forge a semantic lie and then reseal both digests, so the
+# integrity checks pass and only the named semantic check can refuse. A forgery
+# refused by a digest check would prove nothing about the semantic one, so each
+# expects the semantic message, through both public verification entry points.
+def _refused_after_reseal(envelope: dict, message: str) -> None:
+    _resign(envelope)
+    raw = json.dumps(envelope)
+    for verifier in (stable_export.verify_export, stable_export.verify_export_receipt):
+        with pytest.raises(JanusError, match=message):
+            verifier(raw)
+
+
+def test_resealed_export_cannot_reorder_records(populated_ledger):
+    db, _, _ = populated_ledger
+    envelope = _envelope(stable_export.export_gates(db))
+    records = envelope["document"]["records"]
+    assert len({entry["record"]["id"] for entry in records}) == 2
+    records.reverse()
+
+    _refused_after_reseal(envelope, "records are not in canonical order")
+
+
+@pytest.mark.parametrize(
+    ("closed_by", "forged_type"),
+    [("ruling", "non_ruling_closure"), ("closure", "human_ruling")],
+)
+def test_resealed_export_cannot_relabel_who_ended_the_gate(
+    populated_ledger, closed_by, forged_type
+):
+    db, ruled, superseded = populated_ledger
+    gate_id = ruled if closed_by == "ruling" else superseded
+    envelope = _envelope(stable_export.export_gates(db, gate_id))
+    event = envelope["document"]["records"][0]["record"]["terminal_event"]
+    assert event["type"] != forged_type
+    event["type"] = forged_type
+
+    _refused_after_reseal(envelope, r"terminal_event\.type is incompatible")
+
+
+@pytest.mark.parametrize("keep_digest", [True, False], ids=["digest-kept", "digest-dropped"])
+def test_resealed_export_cannot_downgrade_bound_ruling_evidence(populated_ledger, keep_digest):
+    db, ruled, _ = populated_ledger
+    envelope = _envelope(stable_export.export_gates(db, ruled))
+    evidence = envelope["document"]["records"][0]["record"]["terminal_event"][
+        "binding_evidence"
+    ]
+    assert evidence["status"] == "recorded"
+    evidence["status"] = "not_applicable"
+    if not keep_digest:
+        evidence["sha256"] = None
+
+    _refused_after_reseal(envelope, "binding_evidence status is incompatible")
+
+
+def test_resealed_export_cannot_give_a_non_ruling_closure_an_option(tmp_path: Path):
+    db = tmp_path / "withdrawn.db"
+    conn = core.connect(db)
+    gate_id = _gate(
+        conn,
+        options=[
+            {"id": "ship", "label": "Ship it", "recommended": True},
+            {"id": "hold", "label": "Hold", "recommended": False},
+        ],
+    )
+    core.close_gate(conn, gate_id, state="withdrawn", reason="no longer needed", actor="tester")
+    conn.close()
+    envelope = _envelope(stable_export.export_gates(db, gate_id))
+    event = envelope["document"]["records"][0]["record"]["terminal_event"]
+    assert event["type"] == "non_ruling_closure" and event["option_id"] is None
+    event["option_id"] = "ship"
+
+    _refused_after_reseal(envelope, r"terminal_event\.option_id must be null")
+
+
+@pytest.mark.parametrize("forgery", ["other-gate", "extra-record"])
+def test_resealed_export_selection_must_equal_its_records(populated_ledger, forgery):
+    db, ruled, superseded = populated_ledger
+    if forgery == "other-gate":
+        envelope = _envelope(stable_export.export_gates(db, ruled))
+        envelope["document"]["selection"]["gate_id"] = superseded
+    else:
+        envelope = _envelope(stable_export.export_gates(db))
+        assert len(envelope["document"]["records"]) == 2
+        envelope["document"]["selection"]["gate_id"] = ruled
+
+    _refused_after_reseal(envelope, "exact-gate selection does not match its record")
+
+
 def test_duplicate_json_keys_and_floats_are_not_canonical():
     with pytest.raises(JanusError, match="duplicate JSON key"):
         stable_export.verify_export('{"schema":"one","schema":"two"}')

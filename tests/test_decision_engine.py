@@ -85,6 +85,49 @@ def test_ineligible_context_abstains_without_calling_the_model(conn):
     assert core.get_gate(conn, gate_id)["state"] == "open"
 
 
+# Each case is otherwise fully eligible (safe facts, test environment, authority
+# kind), so the human-only rule under test is the only blocker. An adapter that
+# would approve proves the rule stops the model call, not merely the verdict.
+@pytest.mark.parametrize("kind", ["irreversible", "resource"])
+def test_human_only_gate_kinds_abstain_without_calling_the_model(conn, kind):
+    assert kind in decision_engine.POLICY["human_only_gate_kinds"]
+    gate_id = _gate(conn, kind=kind)
+    _context(conn, gate_id)
+    adapter = decision_engine.InMemoryAdapter(_output("approve", "must.not.run"))
+
+    prediction = decision_engine.record_shadow_prediction(
+        conn,
+        gate_id,
+        engine=decision_engine.DecisionEngine(adapter),
+        actor="tester+codex",
+    )
+
+    assert prediction["reason_codes"] == [f"human_only.kind.{kind}"]
+    assert prediction["verdict"] == "abstain"
+    assert prediction["inference"]["attempted"] is False
+    assert adapter.calls == []
+
+
+@pytest.mark.parametrize("environment", ["production", "unknown"])
+def test_human_only_environments_abstain_without_calling_the_model(conn, environment):
+    assert environment in decision_engine.POLICY["human_only_environments"]
+    gate_id = _gate(conn)
+    _context(conn, gate_id, environment=environment)
+    adapter = decision_engine.InMemoryAdapter(_output("approve", "must.not.run"))
+
+    prediction = decision_engine.record_shadow_prediction(
+        conn,
+        gate_id,
+        engine=decision_engine.DecisionEngine(adapter),
+        actor="tester+codex",
+    )
+
+    assert prediction["reason_codes"] == [f"human_only.environment.{environment}"]
+    assert prediction["verdict"] == "abstain"
+    assert prediction["inference"]["attempted"] is False
+    assert adapter.calls == []
+
+
 def test_valid_shadow_prediction_is_append_only_non_terminal_and_exported(conn, tmp_path):
     gate_id = _gate(conn)
     context = _context(conn, gate_id)

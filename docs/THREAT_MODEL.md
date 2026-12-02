@@ -121,7 +121,32 @@ command held locally and becomes effective on the next run. Janus therefore
 does not hold SQLite's global writer lock across an arbitrary shell timeout
 merely to freeze the revision table. A check that hangs is killed and recorded
 as exit `124` rather than escaping as an exception, because an unrecorded check
-is indistinguishable from one never run.
+is indistinguishable from one never run. The same holds on every path once a
+check has started: output is captured as bytes and decoded with replacement, an
+interrupted check is recorded as exit `130`, and a timeout or interrupt kills
+the check's whole process group, not only its shell. Exits `124`, `126`, `127`
+and `130` read as "check broken", never as "not yet".
+
+A check is executable text running as the operator, so it could call Janus.
+Checks run without `JANUS_SEAT` and with `JANUS_READ_ONLY=1`, under which the
+CLI refuses every command that writes to the ledger; a check can read the
+ledger but cannot record a ruling, context or observation through Janus. A
+check that unsets the variable is not stopped: this guards against a check
+writing by accident or through a naive script, not against a hostile one.
+
+**Display injection.** Every question, consumer, option and reason is text an
+agent wrote and a human reads before ruling. Until 2026-12 only check commands
+were escaped: a question carrying `ESC[2K` displayed as a different question, a
+consumer carrying a newline printed a fake `RULED approved` line under an open
+gate, and an OSC 52 clipboard write reached `list`, `board` and `show`. Janus now
+refuses C0 and C1 controls, DEL, bidi controls and Unicode line separators in
+prose at write time (line feeds and tabs are allowed only in multi-line prose:
+decay, option detail, reasons). Readers print ledger records from a copy in
+which those characters and every line break are visible escapes, so rows
+written earlier or by a foreign writer stay inert, and every command but
+`export` and `verify-export`, whose bytes are evidence, escapes any control but
+line feed and tab on stdout and stderr. Other non-ASCII text is shown as
+written.
 
 *Where this becomes remote code execution.* Everything above holds only while a
 gate can be written solely by a process already running as this user — writing a
@@ -183,7 +208,12 @@ visible-before-invoked rule above.
 **Approval drift.** A ruling that names an artifact loosely can be replayed
 against different bytes. Mitigated by binding a SHA-256 at ruling time, recorded
 by Janus and enforced by the consumer — never by Janus, which would put it in
-the permission path.
+the permission path. `decide` reads the artifact once and records the digest it
+checked; bytes that change between that check and the write refuse the ruling
+rather than bind bytes nobody checked, and `--expect-sha256` ties the ruling to
+the digest the human reviewed. A git revision must resolve, through
+`rev-parse --verify --end-of-options`, to a full commit id, so an option-like
+revision cannot bind the digest of git's echoed text.
 
 **Unaccountable decision-making.** ADR 0006 permits a progression toward
 delegated machine verdicts, which creates the project's sharpest new threat: a

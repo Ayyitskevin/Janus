@@ -14,6 +14,7 @@ import json
 import os
 import pwd
 import re
+import signal
 import sqlite3
 import stat
 import subprocess
@@ -31,6 +32,34 @@ _SEAT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _REQUEST_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}")
 _CONTEXT_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _REASON_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+# Text a human reads must not be able to repaint, reorder or split what they
+# see: C0 and C1 controls (ESC starts every terminal escape; CR and line
+# breaks fake a line), DEL, bidi controls and Unicode line/paragraph
+# separators. Independent review M1 (docs/evals/2026-12-02-independent-review.md)
+# rewrote a question in place with ESC[2K and printed a fake ruling line from
+# a consumer carrying a newline. Prose may span lines where noted; nothing
+# may carry the rest.
+_BIDI_AND_SEPARATORS = "\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029"
+UNSAFE_LINE_TEXT = re.compile(f"[\x00-\x1f\x7f-\x9f{_BIDI_AND_SEPARATORS}]")
+UNSAFE_TEXT = re.compile(f"[\x00-\x08\x0b-\x1f\x7f-\x9f{_BIDI_AND_SEPARATORS}]")
+
+
+def refuse_control_text(field: str, value: str | None, *, multiline: bool = False) -> None:
+    """Refuse text a terminal would act on instead of show.
+
+    `multiline` allows line feeds and tabs (a reason or an option's detail);
+    everything else, carriage returns included, is refused in every field.
+    """
+    if value is None:
+        return
+    found = (UNSAFE_TEXT if multiline else UNSAFE_LINE_TEXT).search(value)
+    if found:
+        raise JanusError(
+            f"{field} contains the control character {ascii(found.group())[1:-1]}. "
+            "Text a human reads may not carry terminal controls, bidi controls"
+            + (" or carriage returns." if multiline else " or line breaks.")
+        )
 DECISION_CONTEXT_SCHEMA = "janus.decision-context.v1"
 DECISION_CONTEXT_EVENT_SCHEMA = "janus.decision-context-event.v1"
 DECISION_FEEDBACK_SCHEMA = "janus.decision-feedback.v1"
@@ -158,18 +187,39 @@ def digest_file(path: str | Path) -> str:
     return h.hexdigest()
 
 
+_GIT_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
 def git_commit_sha(repo: str | Path, rev: str) -> str:
-    """The full commit id a revision names right now, or a JanusError."""
+    """The full commit id a revision names right now, or a JanusError.
+
+    `--verify` makes git answer with exactly one object id or fail, and
+    `--end-of-options` makes a revision that looks like an option a revision.
+    Without them `rev-parse` echoes an unknown option such as `--git-dir^{commit}`
+    and exits 0, so a gate bound the digest of that text, not of a commit. The
+    answer must also be a full hex object id, so nothing else is ever bound.
+    """
     repo = Path(repo).expanduser()
-    p = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", f"{rev}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if p.returncode != 0:
-        raise JanusError(f"cannot bind: git could not resolve {rev!r} in {repo}")
-    return p.stdout.strip()
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+             "--end-of-options", f"{rev}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise JanusError(f"cannot bind: git did not answer within 30s in {repo}") from e
+    except OSError as e:
+        # A missing git reached the caller as a FileNotFoundError traceback
+        # (independent review L4); `show` must read CANNOT VERIFY instead.
+        detail = e.strerror or type(e).__name__
+        raise JanusError(f"cannot bind: could not run git ({detail})") from e
+    sha = p.stdout.strip()
+    if p.returncode != 0 or not _GIT_OBJECT_ID.fullmatch(sha):
+        raise JanusError(f"cannot bind: git could not resolve {rev!r} to a commit in {repo}")
+    return sha
 
 
 def digest_git_object(repo: str | Path, rev: str) -> str:
@@ -228,25 +278,46 @@ def verify_binding(kind: str, locator: str, expected: str) -> tuple[bool | None,
     prints this verbatim; Janus states the drift and stops there, because
     enforcing it would put Janus in the permission path.
     """
+    if kind == "text":
+        return None, "inline text binding — nothing live to re-check"
+    if kind not in {"file", "git"}:
+        return None, f"unknown binding kind {kind!r}"
     try:
-        if kind == "file":
-            actual = digest_file(locator)
-        elif kind == "git":
-            repo, rev = locator.rsplit("@", 1)
-            actual = digest_git_object(repo, rev)
-        elif kind == "text":
-            return None, "inline text binding — nothing live to re-check"
-        else:
-            return None, f"unknown binding kind {kind!r}"
+        actual = live_digest(kind, locator, expected)
     except JanusError as e:
         return None, f"CANNOT VERIFY — {e}"
+    return compare_binding(expected, actual)
+
+
+BINDING_DRIFT = (
+    "BINDING NO LONGER MATCHES — the artifact changed since it was bound. "
+    "The binding still identifies the earlier bytes; it does not follow "
+    "later changes."
+)
+
+
+def compare_binding(expected: str, actual: str) -> tuple[bool, str]:
+    """Compare a digest already read with the one a binding expects."""
     if actual == expected:
         return True, "binding matches: the bound bytes are the live bytes"
-    return False, (
-        "BINDING NO LONGER MATCHES — the artifact changed since it was bound. "
-        "The binding still identifies the earlier bytes; it does not follow "
-        "later changes."
-    )
+    return False, BINDING_DRIFT
+
+
+def live_digest(kind: str, locator: str, stored: str) -> str:
+    """The digest the bound artifact has right now, in the form a ruling records.
+
+    Raises JanusError when the artifact cannot be read or the kind is unknown.
+    An inline text binding has nothing live to re-read, so its digest is the
+    one stored at raise time.
+    """
+    if kind == "file":
+        return digest_file(locator)
+    if kind == "git":
+        repo, rev = locator.rsplit("@", 1)
+        return digest_git_object(repo, rev)
+    if kind == "text":
+        return stored
+    raise JanusError(f"unknown binding kind {kind!r}")
 
 
 def binding_basis(gate: dict) -> tuple[str | None, str]:
@@ -673,6 +744,10 @@ def _connect_existing_path(path: Path) -> sqlite3.Connection:
     try:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON")
+        # A REPLACE that deletes a conflicting row fires DELETE triggers only
+        # with recursive triggers on; 0007 also refuses the conflicting insert
+        # itself, for writers that do not set this.
+        conn.execute("PRAGMA recursive_triggers = ON")
         conn.execute("PRAGMA journal_mode = WAL")
         migrate(conn)
     except JanusError:
@@ -730,14 +805,100 @@ def migrate(conn: sqlite3.Connection) -> list[str]:
                     "Migrations are forward-only; add a new one."
                 )
             continue
-        conn.executescript(sql)
-        conn.execute(
-            "INSERT INTO schema_migrations (version, applied_at, checksum) VALUES (?,?,?)",
-            (version, now(), digest),
+        # One transaction per migration: its statements and its history row
+        # commit together or not at all. executescript() autocommits each
+        # statement of a script that does not open its own transaction, so a
+        # crash part-way through left half a schema and no history row, and
+        # every later open failed on "already exists". 0006 and later open
+        # the transaction themselves; the migrator opens it for the others and
+        # always closes it.
+        opens_own = _OPENS_TRANSACTION.search(sql) is not None
+        script = (
+            ("" if opens_own else "BEGIN IMMEDIATE;\n")
+            + sql
+            + "\n;\nINSERT INTO schema_migrations (version, applied_at, checksum)"
+            + f" VALUES ({_sql_text(version)}, {_sql_text(now())}, {_sql_text(digest)});"
+            + "\nCOMMIT;"
         )
-        conn.commit()
+        try:
+            conn.executescript(script)
+        except sqlite3.Error:
+            if conn.in_transaction:
+                conn.rollback()
+            # Another process may have applied this migration between our read
+            # and our write lock. Its row, with the same checksum, is success.
+            row = conn.execute(
+                "SELECT checksum FROM schema_migrations WHERE version = ?", (version,)
+            ).fetchone()
+            if row is not None and row["checksum"] == digest:
+                continue
+            raise
         run.append(version)
     return run
+
+
+# A trigger statement as the packaged migrations write it: CREATE TRIGGER
+# through the END that closes its body. Janus's trigger bodies hold no nested
+# END, so the first one closes the statement.
+_TRIGGER_STATEMENT = re.compile(
+    r"CREATE\s+TRIGGER\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\b.*?\bEND\b",
+    re.IGNORECASE | re.DOTALL,
+)
+
+
+def _normalized_sql(sql: str) -> str:
+    without_comments = re.sub(r"--[^\n]*", " ", sql)
+    return " ".join(without_comments.split()).rstrip(";").strip()
+
+
+def expected_triggers() -> dict[str, str]:
+    """Every trigger the packaged migrations create, by name, as normalized SQL."""
+    found: dict[str, str] = {}
+    for f in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        for match in _TRIGGER_STATEMENT.finditer(f.read_text()):
+            found[match.group(1)] = _normalized_sql(match.group(0))
+    return found
+
+
+def trigger_findings(conn: sqlite3.Connection) -> list[str]:
+    """Differences between the ledger's triggers and the packaged migrations'.
+
+    The refusals that make the ledger append-only are triggers; a dropped or
+    rewritten one leaves every row writable while the rest of the ledger looks
+    healthy. Only migrations this ledger has applied are expected.
+    """
+    applied = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
+    expected: dict[str, str] = {}
+    for f in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        if f.stem in applied:
+            for match in _TRIGGER_STATEMENT.finditer(f.read_text()):
+                expected[match.group(1)] = _normalized_sql(match.group(0))
+    present = {
+        r["name"]: _normalized_sql(r["sql"] or "")
+        for r in conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'")
+    }
+    findings = [f"trigger {name} is missing" for name in sorted(set(expected) - set(present))]
+    findings += [
+        f"trigger {name} differs from its migration"
+        for name in sorted(set(expected) & set(present))
+        if expected[name] != present[name]
+    ]
+    findings += [
+        f"trigger {name} is not created by any applied migration"
+        for name in sorted(set(present) - set(expected))
+    ]
+    return findings
+
+
+# A migration that opens its own transaction says so on a line of its own
+# (0006 onward). Trigger bodies use "BEGIN SELECT ..." or "BEGIN" followed by
+# statements, never "BEGIN IMMEDIATE;".
+_OPENS_TRANSACTION = re.compile(r"(?im)^\s*BEGIN\s+IMMEDIATE\s*;")
+
+
+def _sql_text(value: str) -> str:
+    """A SQL string literal for a value the migrator itself produced."""
+    return "'" + value.replace("'", "''") + "'"
 
 
 def audit(conn: sqlite3.Connection, actor: str, verb: str,
@@ -949,10 +1110,37 @@ def _feedback_values(
         counterfactual = " ".join(counterfactual.split())
         if not counterfactual or len(counterfactual) > 500:
             raise JanusError("counterfactual must be 1-500 characters")
+        refuse_control_text("counterfactual", counterfactual)
     return codes, counterfactual
 
 
 # --------------------------------------------------------------- gates ----
+_HORIZON_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _horizon(value: str | None) -> str | None:
+    """An ISO date (or an ISO datetime that starts with one), or a JanusError.
+
+    The board compares a horizon's first ten characters with today's date, so
+    anything else was stored and then never marked overdue: `tomorrow` sorted
+    after every date (independent review L5).
+    """
+    if value is None:
+        return None
+    horizon = value.strip()
+    try:
+        if not _HORIZON_DATE.fullmatch(horizon[:10]):
+            raise ValueError(horizon)
+        datetime.fromisoformat(horizon)
+    except ValueError:
+        raise JanusError(
+            f"horizon {value!r} is not an ISO date such as 2026-12-31 (an ISO "
+            "datetime starting with one is also accepted). Omit it rather than "
+            "guess."
+        ) from None
+    return horizon
+
+
 def new_id() -> str:
     return "g" + uuid.uuid4().hex[:11]
 
@@ -1020,6 +1208,31 @@ def raise_gate(
             "them is evidence the enum is wrong: raise that as a finding."
         )
     question = " ".join(question.split())
+    # Refused here, with the field named, rather than by a CHECK or FOREIGN
+    # KEY constraint that reached the caller as a traceback (review L4).
+    for name, value in (("question", question), ("decay", decay), ("consumer", consumer)):
+        if not value or not value.strip():
+            raise JanusError(
+                f"{name} is empty. A gate needs a question, the decay that worsens "
+                "while it waits, and the consumer who acts on the answer."
+            )
+    for opt in options or ():
+        if not str(opt.get("id") or "").strip() or not str(opt.get("label") or "").strip():
+            raise JanusError("every option needs a non-empty id and label")
+    refuse_control_text("question", question)
+    refuse_control_text("decay", decay, multiline=True)
+    refuse_control_text("consumer", consumer)
+    refuse_control_text("horizon", horizon)
+    refuse_control_text("cites", cites)
+    for opt in options or ():
+        refuse_control_text("option id", opt["id"])
+        refuse_control_text("option label", opt["label"])
+        refuse_control_text("option detail", opt.get("detail"), multiline=True)
+    horizon = _horizon(horizon)
+    if cites is not None and conn.execute(
+        "SELECT 1 FROM gates WHERE id = ?", (cites,)
+    ).fetchone() is None:
+        raise JanusError(f"cites names no gate in this ledger: {cites!r}")
     if len(question) > 280:
         raise JanusError(
             "question is longer than 280 characters — a gate a tired human "
@@ -1071,13 +1284,29 @@ def close_gate(
     conn: sqlite3.Connection, gate_id: str, *, state: str, reason: str, actor: str,
     option_id: str | None = None, rebind: bool = True,
     reason_codes: list[str] | None = None, counterfactual: str | None = None,
+    checked_sha256: str | None = None,
 ) -> dict:
-    """Write the one terminal event. The UNIQUE PK on rulings enforces 'never both'."""
+    """Write the one terminal event. The UNIQUE PK on rulings enforces 'never both'.
+
+    `checked_sha256` is the live digest the caller already compared with the
+    binding and showed the human. When it is given, the ruling records exactly
+    those bytes, and is refused, leaving the gate open, if the artifact no
+    longer has them when the ruling is written.
+    """
     if state not in TERMINAL_STATES:
         raise JanusError(f"state must be one of {', '.join(TERMINAL_STATES)}")
     gate = get_gate(conn, gate_id)
     if gate is None:
         raise JanusError(f"no such gate: {gate_id}")
+    if checked_sha256 is not None:
+        if not (state in RULED_STATES and gate["binding_sha256"]):
+            raise JanusError(
+                f"cannot record {state} against checked bytes: only an approved "
+                f"or refused ruling on a bound gate records bytes. Gate {gate_id} "
+                "remains open."
+            )
+        if not _SHA256_HEX.fullmatch(checked_sha256):
+            raise JanusError("checked_sha256 must be a full lowercase SHA-256 hex digest")
     if gate["ruling"] is not None:
         r = gate["ruling"]
         raise JanusError(
@@ -1085,6 +1314,7 @@ def close_gate(
             f"{r['ruled_by']}). A gate is open or closed and never both — a "
             "reversal is a NEW gate that cites this one."
         )
+    refuse_control_text("reason", reason, multiline=True)
     feedback = _feedback_values(reason_codes, counterfactual)
     if feedback is not None and state not in RULED_STATES:
         raise JanusError("decision feedback belongs only to approved or refused rulings")
@@ -1099,9 +1329,21 @@ def close_gate(
     # drifted in between, the ruling honestly records the bytes actually ruled
     # on; the CLI warns before writing, and `show` reports later drift. Janus
     # records the binding and never enforces it.
+    #
+    # When the caller checked the bytes first, the artifact is hashed again
+    # here and must still be those bytes. Recording this second read without
+    # the comparison let a ruling bind bytes the drift check never saw: a file
+    # swapped between the two reads was approved with no warning (independent
+    # review H3, docs/evals/2026-12-02-independent-review.md).
     bound = digest_of_live(gate) if (
         rebind and state in RULED_STATES and gate["binding_sha256"]
     ) else None
+    if checked_sha256 is not None and bound is not None and bound != checked_sha256:
+        raise JanusError(
+            f"cannot record {state}: the bound artifact changed after it was "
+            f"checked (checked {checked_sha256[:16]}, now {bound[:16]}). The "
+            f"gate {gate_id} remains open. Review what is there now and rule again."
+        )
     if state in RULED_STATES and gate["binding_sha256"] and bound is None:
         if not rebind:
             raise JanusError(
@@ -1153,12 +1395,8 @@ def close_gate(
 
 def digest_of_live(gate: dict) -> str | None:
     try:
-        if gate["binding_kind"] == "file":
-            return digest_file(gate["binding_locator"])
-        if gate["binding_kind"] == "git":
-            repo, rev = gate["binding_locator"].rsplit("@", 1)
-            return digest_git_object(repo, rev)
-        return gate["binding_sha256"]
+        return live_digest(gate["binding_kind"], gate["binding_locator"],
+                           gate["binding_sha256"])
     except JanusError:
         return None
 
@@ -1387,6 +1625,7 @@ def revise_check(conn: sqlite3.Connection, gate_id: str, kind: str, command: str
         raise JanusError(f"no such gate: {gate_id}")
     if not command.strip():
         raise JanusError("a revision needs a command")
+    refuse_control_text("reason", reason, multiline=True)
     if not reason.strip():
         raise JanusError(
             "a revision needs a reason, and it should say what the old check "
@@ -1412,6 +1651,44 @@ def effective_check(conn: sqlite3.Connection, gate_id: str, kind: str,
 
 
 TIMEOUT_EXIT = 124
+INTERRUPTED_EXIT = 130
+
+# Exits that mean the check did not measure anything. Read as "not yet" they
+# would turn a broken check into evidence of slack (independent review M3).
+# 126 and 127 are the shell's "found but not executable" and "not found".
+BROKEN_EXITS = {
+    TIMEOUT_EXIT: "timed out",
+    126: "not executable",
+    127: "command not found",
+    INTERRUPTED_EXIT: "interrupted",
+}
+
+# Set in every stored check's environment. A check observes; the CLI refuses
+# every command that writes to the ledger while it is set, so a check cannot
+# record a ruling, an observation or a context through Janus (review L2). The
+# check runs as the operator and could unset it: this keeps a check from
+# writing by accident or by a naive script, not from a determined one.
+READ_ONLY_ENV = "JANUS_READ_ONLY"
+
+
+def _check_environment() -> dict[str, str]:
+    env = {key: value for key, value in os.environ.items() if key != "JANUS_SEAT"}
+    env[READ_ONLY_ENV] = "1"
+    return env
+
+
+def _stop_check(process: subprocess.Popen) -> None:
+    """Kill the check's whole process group, not only its shell."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        process.kill()
+    try:
+        process.wait(timeout=5)
+    finally:
+        for pipe in (process.stdout, process.stderr):
+            if pipe is not None:
+                pipe.close()
 
 
 def observe(conn: sqlite3.Connection, gate_id: str, kind: str, actor: str,
@@ -1447,13 +1724,14 @@ def observe(conn: sqlite3.Connection, gate_id: str, kind: str, actor: str,
     # (it is not an OSError, so the handlers around this did not catch it), and
     # it wrote nothing — leaving a hung check indistinguishable from one that
     # was never run. Unknown must never be reachable by accident.
-    try:
-        p = subprocess.run(cmd, shell=True, capture_output=True, text=True,
-                           timeout=timeout)
-        code, note = p.returncode, (p.stdout or p.stderr)[:200]
-    except subprocess.TimeoutExpired:
-        code = TIMEOUT_EXIT
-        note = f"no result in {timeout}s — the check was killed, not answered"
+    #
+    # Once the command has started, every path records it. Output is captured
+    # as bytes and decoded with replacement: a check that printed one non-UTF-8
+    # byte used to run, take its effect, and then fail to decode, so no
+    # observation recorded that it ran (independent review M2). The check runs
+    # in its own process group so a timeout or an interrupt kills everything it
+    # started; killing only `sh` left background children running.
+    code, note, interrupted = _run_check(cmd, timeout)
     conn.execute(
         "INSERT INTO observations (gate_id, at, kind, command, exit_code, note)"
         " VALUES (?,?,?,?,?,?)",
@@ -1461,4 +1739,37 @@ def observe(conn: sqlite3.Connection, gate_id: str, kind: str, actor: str,
     )
     audit(conn, actor, f"observe:{kind}", gate_id, f"exit={code}")
     conn.commit()
+    if interrupted is not None:
+        raise interrupted
     return {"kind": kind, "command": cmd, "exit_code": code, "output": note}
+
+
+def _run_check(command: str, timeout: int) -> tuple[int, str, BaseException | None]:
+    """Run one stored check. Once it has started this returns, never raises.
+
+    Returns the exit status, the first 200 characters of its output, and the
+    exception that interrupted it, if any, for the caller to re-raise after
+    recording the run.
+    """
+    process = subprocess.Popen(
+        command, shell=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        stdin=subprocess.DEVNULL, env=_check_environment(), start_new_session=True,
+    )
+    try:
+        out, err = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        _stop_check(process)
+        return TIMEOUT_EXIT, f"no result in {timeout}s — the check was killed, not answered", None
+    except BaseException as exc:
+        _stop_check(process)
+        return INTERRUPTED_EXIT, "interrupted before it answered — the check was killed", exc
+    return process.returncode, (out or err).decode("utf-8", errors="replace")[:200], None
+
+
+def check_verdict(kind: str, exit_code: int) -> str:
+    """What one observation's exit status says, in the words every reader uses."""
+    if exit_code in BROKEN_EXITS:
+        return f"check broken: {BROKEN_EXITS[exit_code]}"
+    if kind == "delivery":
+        return "check reported success" if exit_code == 0 else "not confirmed"
+    return "occurred" if exit_code == 0 else "not yet"

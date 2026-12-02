@@ -123,17 +123,22 @@ def _committed_copy(root: Path) -> tuple[Path, str, str]:
     _run("git", "init", "-q", cwd=repo)
     _run("git", "config", "user.name", "Janus test", cwd=repo)
     _run("git", "config", "user.email", "janus-test@example.invalid", cwd=repo)
-    newest_migration = (
-        repo / "src" / "janus" / "migrations" / "0006_raise_request_id.sql"
+    # The rollback predates migration 0006, so it packages none of 0006 and
+    # the migrations after it; the candidate packages all of them.
+    newer_migrations = sorted(
+        path for path in (repo / "src" / "janus" / "migrations").glob("*.sql")
+        if path.stem >= "0006_raise_request_id"
     )
-    newest_migration_bytes = newest_migration.read_bytes()
-    newest_migration.unlink()
+    newer_bytes = {path: path.read_bytes() for path in newer_migrations}
+    for path in newer_migrations:
+        path.unlink()
     _run("git", "add", ".", cwd=repo)
-    _run("git", "commit", "-qm", "rollback without migration 0006", cwd=repo)
+    _run("git", "commit", "-qm", "rollback without migration 0006 or later", cwd=repo)
     rollback = _run("git", "rev-parse", "HEAD", cwd=repo).stdout.strip()
-    newest_migration.write_bytes(newest_migration_bytes)
-    _run("git", "add", str(newest_migration.relative_to(repo)), cwd=repo)
-    _run("git", "commit", "-qm", "candidate adds migration 0006", cwd=repo)
+    for path, data in newer_bytes.items():
+        path.write_bytes(data)
+        _run("git", "add", str(path.relative_to(repo)), cwd=repo)
+    _run("git", "commit", "-qm", "candidate adds migration 0006 and later", cwd=repo)
     candidate = _run("git", "rev-parse", "HEAD", cwd=repo).stdout.strip()
     return repo, rollback, candidate
 
@@ -268,6 +273,7 @@ def test_end_to_end_bundle_is_private_exact_and_non_deploying(tmp_path):
         "0004_decision_learning_events",
         "0005_shadow_predictions",
         "0006_raise_request_id",
+        "0007_insert_conflicts_refused",
     ]
     assert manifest["rehearsal"]["candidate"]["packaged_migrations"] == [
         "0001_initial",
@@ -276,6 +282,7 @@ def test_end_to_end_bundle_is_private_exact_and_non_deploying(tmp_path):
         "0004_decision_learning_events",
         "0005_shadow_predictions",
         "0006_raise_request_id",
+        "0007_insert_conflicts_refused",
     ]
     assert manifest["rehearsal"]["rollback"]["packaged_migrations"] == [
         "0001_initial",
