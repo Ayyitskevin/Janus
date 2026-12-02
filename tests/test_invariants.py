@@ -15,6 +15,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import pwd
 import re
 import stat
 import shutil
@@ -1114,9 +1115,11 @@ def test_a_question_too_long_to_answer_is_refused(conn):
 
 # ------------------------------------------------------ seat attribution ----
 def test_seat_is_appended_to_the_os_user_never_replaces_it(monkeypatch):
+    # The OS user is the effective uid's account, never `$USER` (review H2).
     monkeypatch.setenv("USER", "kevin-lee")
-    assert core.seat_actor(None) == "kevin-lee"
-    assert core.seat_actor("codex") == "kevin-lee+codex"
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    assert core.seat_actor(None) == me
+    assert core.seat_actor("codex") == f"{me}+codex"
 
 
 def test_a_seat_label_cannot_smuggle_another_identity(monkeypatch):
@@ -1955,6 +1958,7 @@ def test_learning_scorecard_counts_only_prospective_context_and_feedback(tmp_pat
 
     assert json.loads(_stats(db, "--json"))["decision_learning"] == {
         "eligible_human_rulings": 2,
+        "relayed_rulings_excluded": 0,
         "with_pre_ruling_context": 1,
         "with_structured_feedback": 1,
         "approvals": 1,

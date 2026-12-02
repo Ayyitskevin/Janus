@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pwd
 import re
 import signal
 import sqlite3
@@ -96,15 +97,33 @@ def now() -> str:
 
 
 # ---------------------------------------------------------------- seat ----
+def os_identity() -> str:
+    """The account this process runs as, from the effective uid, not `$USER`.
+
+    `$USER` is whatever the caller's environment says: `USER=ceo janus decide`
+    recorded `ruled_by=ceo` (independent review H2,
+    docs/evals/2026-12-02-independent-review.md).
+    """
+    uid = _effective_uid()
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except KeyError:
+        return f"uid{uid}"
+
+
 def seat_actor(declared: str | None = None) -> str:
     """Attribution is `<os_user>` or `<os_user>+<seat>` — never the seat alone.
 
-    A declared seat is a *claim* appended to an OS identity the caller could not
-    forge locally. It never replaces that identity, so a seat label can add
-    detail but can never impersonate. M1 has no remote caller by design; if one
+    The OS user is the effective uid's account name, which the caller cannot
+    change without another account's credentials. It names the account that
+    wrote the row, not the person who decided: every process running as that
+    user, agents included, writes under it. A declared seat is a claim appended
+    to it, so it adds detail and never replaces the identity. A ruling recorded
+    under a seat was relayed by that seat (see `relaying_seat`): Janus cannot
+    tell whether a human made it. M1 has no remote caller by design; if one
     ever exists it must not reach this function.
     """
-    user = os.environ.get("USER") or os.environ.get("LOGNAME") or "unknown"
+    user = os_identity()
     seat = declared if declared is not None else os.environ.get("JANUS_SEAT")
     if not seat:
         return user
@@ -114,6 +133,35 @@ def seat_actor(declared: str | None = None) -> str:
             f"seat {seat!r} is not a plain lowercase label (a-z0-9._-, max 32)"
         )
     return f"{user}+{seat}"
+
+
+def relaying_seat(actor: str | None) -> str | None:
+    """The seat that relayed a ruling, or None for a ruling with no seat.
+
+    A ruling recorded as `<os_user>+<seat>` was written by a declared agent
+    seat. Janus cannot tell whether a human made that decision and the agent
+    relayed it, or the agent made it, so it is shown as relayed and never
+    counted as a human label. A ruling with no seat is the OS user's own.
+
+    Any `+` in the actor means relayed, whether or not the text after it is a
+    valid seat label. `seat_actor` never writes a malformed seat, so one can
+    only come from another writer, and the safe reading of an actor Janus did
+    not write is "not a human label". (Validating the seat instead let
+    `kevin+codex\n` read as relayed and `kevin+Codex` as human.) An OS account
+    whose own name contains `+` therefore records no human labels.
+    """
+    if not actor or "+" not in actor:
+        return None
+    return actor.rpartition("+")[2] or "(unnamed)"
+
+
+def is_human_label(ruling: dict | None) -> bool:
+    """An approved or refused ruling recorded without a relaying seat."""
+    return (
+        ruling is not None
+        and ruling["state"] in RULED_STATES
+        and relaying_seat(ruling["ruled_by"]) is None
+    )
 
 
 # ------------------------------------------------------------- binding ----

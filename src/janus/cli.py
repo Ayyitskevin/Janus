@@ -299,6 +299,10 @@ def cmd_show(a, conn) -> int:
     if g["ruling"]:
         r = g["ruling"]
         print(f"\n  RULED     {r['state']} by {r['ruled_by']} at {r['ruled_at']}")
+        if r["state"] in core.RULED_STATES and core.relaying_seat(r["ruled_by"]):
+            print(f"            relayed by seat {core.relaying_seat(r['ruled_by'])}: "
+                  "Janus cannot tell whether a human made this ruling, and it is "
+                  "never counted as a human label")
         print(f"            reason: {r['reason']}")
         if r["option_id"]:
             print(f"            chose:  {r['option_id']}")
@@ -660,6 +664,7 @@ def cmd_shadow_report(a, conn) -> int:
     print(
         f"  labeled predictions {report['labeled_predictions']} of "
         f"{report['human_rulings']} human ruling(s) · "
+        f"relayed by a seat, excluded {report['relayed_rulings_excluded']} · "
         f"not evaluated {report['not_evaluated_predictions']}"
     )
     for label in (
@@ -700,6 +705,20 @@ _CLOSING_NOTE = {
     "superseded": "NOBODY RULED — the world moved past the question. The reason records "
                   "WHAT overtook it, never that anything was decided.",
 }
+
+
+def _relayed_note(actor: str) -> str:
+    return (
+        f"This records a ruling relayed by seat {core.relaying_seat(actor)}. Janus "
+        "cannot tell whether a human made it, so it is never counted as a human "
+        "label. It grants nothing: the consumer re-verifies before acting."
+    )
+
+
+def _closing_note(state: str, actor: str) -> str:
+    if state in core.RULED_STATES and core.relaying_seat(actor):
+        return _relayed_note(actor)
+    return _CLOSING_NOTE[state]
 
 
 def _close(a, conn, state: str, reason: str) -> int:
@@ -761,13 +780,16 @@ def _close(a, conn, state: str, reason: str) -> int:
                         checked_sha256=checked)
     if getattr(a, "json", False):
         print(json.dumps(g, indent=2, default=str))
-        print("  " + _CLOSING_NOTE[g["state"]], file=sys.stderr)
+        print("  " + _closing_note(g["state"], actor), file=sys.stderr)
         return 0
     print(f"{a.gate_id} is now {g['state']} (by {_shown(actor)})")
     if g["ruling"] and g["ruling"]["bound_sha256"]:
         print(f"  ruled on bytes @ {g['ruling']['bound_sha256'][:16]}")
-    print("  " + _CLOSING_NOTE[g["state"]])
-    if state in core.RULED_STATES and not g["decision_feedback"]:
+    print("  " + _closing_note(g["state"], actor))
+    if state in core.RULED_STATES and core.relaying_seat(actor):
+        print("  relayed rulings are not labels; policy evaluation will not learn "
+              "from this ruling")
+    elif state in core.RULED_STATES and not g["decision_feedback"]:
         print("  no structured feedback recorded; future policy evaluation cannot "
               "learn from this ruling")
     return 0
@@ -1203,10 +1225,12 @@ def _scorecard(conn) -> dict:
     }
     checked = conn.execute(
         "SELECT COUNT(*) obs, COUNT(DISTINCT gate_id) g FROM observations").fetchone()
-    human_rulings = [
-        gate for gate in gates
+    human_rulings = [gate for gate in gates if core.is_human_label(gate["ruling"])]
+    relayed_rulings = sum(
+        1 for gate in gates
         if gate["ruling"] and gate["ruling"]["state"] in core.RULED_STATES
-    ]
+        and not core.is_human_label(gate["ruling"])
+    )
     with_context = sum(bool(gate["decision_contexts"]) for gate in human_rulings)
     with_feedback = sum(gate["decision_feedback"] is not None for gate in human_rulings)
 
@@ -1225,6 +1249,7 @@ def _scorecard(conn) -> dict:
         "observations": checked["obs"], "gates_ever_checked": checked["g"],
         "decision_learning": {
             "eligible_human_rulings": len(human_rulings),
+            "relayed_rulings_excluded": relayed_rulings,
             "with_pre_ruling_context": with_context,
             "with_structured_feedback": with_feedback,
             "approvals": sum(
@@ -1292,6 +1317,8 @@ def cmd_stats(a, conn) -> int:
           f"feedback {_pct(learning['with_structured_feedback'], eligible_rulings)}")
     print(f"  labels                  approvals {learning['approvals']} · "
           f"refusals {learning['refusals']}")
+    print(f"  relayed by a seat       {learning['relayed_rulings_excluded']} ruling(s), "
+          "never counted as human labels")
     print("  Missing context stays missing; old rulings are never hindsight-backfilled.")
 
     print("\nFIELDS THE BOARD DEPENDS ON")

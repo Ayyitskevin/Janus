@@ -165,6 +165,22 @@ sitting `open` forever. Trust in a board is lost once and not regained; the
 whose thing never arrived reads as progress while the consumer is still blocked —
 hence the delivery check.
 
+**A relayed ruling read as a human one.** Every process running as the
+operator's OS user can record a ruling, agents included. Until 2026-12 the
+recorded identity came from `$USER`, so `USER=ceo janus decide` recorded
+`ruled_by=ceo`, and a ruling recorded under `--seat codex` was printed as "a
+human ruled" and counted by `shadow-report` and `stats` as a human label
+(independent review H2). Identity now comes from the effective uid's account,
+which a caller cannot change without another account's credentials. A ruling
+recorded as `<user>+<seat>` was relayed by that seat: `decide` and `show` say
+so, and it is never counted as a human label. Any `+` in the recorded actor
+counts, even after a malformed seat another writer stored. A ruling with no seat is the OS
+user's own. Janus still cannot tell a person at a terminal from an agent that
+runs as the same user without declaring a seat; attribution names the account
+that wrote the row, not who decided. Export v1 marks every approved or refused
+ruling `human_ruling` and carries the seat only in `actor`; an export that types
+relayed rulings explicitly is a separate format change.
+
 **Silent wrong supersession.** `superseded` is the only terminal state settable
 by someone who is neither raiser nor ruler, so it is the easiest to get wrong or
 abuse. Mitigation is attribution and append-only history rather than

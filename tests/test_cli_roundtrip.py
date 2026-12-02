@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import shlex
 import subprocess
 import sys
@@ -77,7 +78,9 @@ def test_installed_cli_preserves_the_evidence_not_authority_boundary(tmp_path: P
     gates = json.loads(run("list", "--state", "all", "--json"))
     assert [(gate["id"], gate["state"]) for gate in gates] == [(gate_id, "open")]
     assert gates[0]["question"] == "Ship this exact candidate?"
-    assert gates[0]["raised_by"] == "tester+codex"
+    # Identity is the effective uid's account, never $USER (review H2).
+    me = pwd.getpwuid(os.geteuid()).pw_name
+    assert gates[0]["raised_by"] == f"{me}+codex"
     assert not marker.exists(), "listing gates executed stored command text"
 
     default_board = run()
@@ -121,7 +124,9 @@ def test_installed_cli_preserves_the_evidence_not_authority_boundary(tmp_path: P
         "--counterfactual",
         "A failed required check would change this decision.",
     )
-    assert "This records that a human ruled. It grants nothing" in ruled
+    # Recorded under --seat codex, so the ruling is relayed, never a human label.
+    assert "This records a ruling relayed by seat codex" in ruled
+    assert "It grants nothing" in ruled and "a human ruled" not in ruled
     assert "ruled on bytes @" in ruled
     assert not marker.exists(), "recording a ruling executed stored command text"
 

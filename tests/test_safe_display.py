@@ -226,7 +226,9 @@ def test_an_environment_identity_is_shown_never_obeyed(tmp_path):
 
     assert result.returncode == 0, result.stderr
     _assert_inert(result.stdout + result.stderr)
-    assert "\\x1b]52;c;" in result.stdout
+    # Identity is the effective uid's account (review H2), so `$USER` never
+    # reaches attribution or output at all.
+    assert "kevin" not in result.stdout
 
 
 def test_an_error_quoting_ledger_text_is_inert(tmp_path):
