@@ -11,6 +11,7 @@ import argparse
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -618,34 +619,58 @@ def _close(a, conn, state: str, reason: str) -> int:
     g = core.get_gate(conn, a.gate_id)
     if g is None:
         raise JanusError(f"no such gate: {a.gate_id}")
+    expected = getattr(a, "expect_sha256", None)
+    if expected is not None:
+        expected = expected.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise JanusError("--expect-sha256 takes a full 64-character SHA-256 hex digest")
+        if not g["binding_sha256"]:
+            raise JanusError(
+                f"gate {a.gate_id} has no binding, so --expect-sha256 has no bytes "
+                "to check. The gate remains open."
+            )
     # Warn BEFORE writing when the bytes drifted — the human should know what
-    # they are actually ruling on.
+    # they are actually ruling on. The artifact is read ONCE here, and that
+    # digest is the one compared, shown and recorded; core.close_gate refuses
+    # the ruling if the artifact no longer has it when the ruling is written.
+    checked = None
     if state in core.RULED_STATES and g["binding_sha256"]:
-        ok, sentence = core.verify_binding(
-            g["binding_kind"], g["binding_locator"], g["binding_sha256"])
-        if ok is False:
-            print(f"warning: {sentence}", file=sys.stderr)
-            if not a.yes:
-                raise JanusError(
-                    "refusing to rule on drifted bytes without --yes. The gate "
-                    "was raised against different content; confirm you have "
-                    "reviewed what is there now."
-                )
-        elif ok is None and g["binding_kind"] != "text":
+        try:
+            checked = core.live_digest(
+                g["binding_kind"], g["binding_locator"], g["binding_sha256"])
+        except JanusError as e:
             # A refusal here protects Janus's own record contract; it does not
             # answer whether any consumer may act. Persisting an approved or
             # refused ruling with no digest would violate invariant 2 and leave
             # a record that can never be re-checked. The core and migration also
             # enforce this so a caller cannot bypass the CLI.
             raise JanusError(
-                f"refusing to rule while the binding is unverifiable: {sentence}. "
+                f"refusing to rule while the binding is unverifiable: CANNOT VERIFY — {e}. "
                 "A ruling must record the bytes ruled on. Restore the artifact, "
                 "or supersede and re-raise the gate with a readable binding."
+            ) from e
+        if expected is not None and checked != expected:
+            raise JanusError(
+                f"refusing to rule: the bound artifact is not the bytes you reviewed "
+                f"(--expect-sha256 {expected[:16]}, live {checked[:16]}). The gate "
+                "remains open."
             )
+        ok, sentence = core.compare_binding(g["binding_sha256"], checked)
+        if ok is False:
+            print(f"warning: {sentence}", file=sys.stderr)
+            # A matching --expect-sha256 names the exact bytes reviewed, which
+            # is a stronger confirmation than --yes.
+            if not a.yes and expected is None:
+                raise JanusError(
+                    "refusing to rule on drifted bytes without --yes. The gate "
+                    "was raised against different content; confirm you have "
+                    "reviewed what is there now."
+                )
     g = core.close_gate(conn, a.gate_id, state=state, reason=reason, actor=actor,
                         option_id=getattr(a, "option", None),
                         reason_codes=getattr(a, "reason_code", None),
-                        counterfactual=getattr(a, "counterfactual", None))
+                        counterfactual=getattr(a, "counterfactual", None),
+                        checked_sha256=checked)
     if getattr(a, "json", False):
         print(json.dumps(g, indent=2, default=str))
         print("  " + _CLOSING_NOTE[g["state"]], file=sys.stderr)
@@ -1516,6 +1541,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     d.add_argument("--option", help="required when the gate offers options")
     d.add_argument("--yes", action="store_true", help="rule even though bytes drifted")
+    d.add_argument(
+        "--expect-sha256",
+        metavar="DIGEST",
+        help="the SHA-256 of the bound bytes you reviewed (sha256sum of a bound file); "
+             "refuse unless the artifact still has it",
+    )
     d.add_argument("--json", action="store_true",
                    help="print the closed gate as JSON; the closing note goes to stderr")
     d.set_defaults(fn=cmd_decide)

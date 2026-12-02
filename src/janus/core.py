@@ -110,18 +110,39 @@ def digest_file(path: str | Path) -> str:
     return h.hexdigest()
 
 
+_GIT_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+
+
 def git_commit_sha(repo: str | Path, rev: str) -> str:
-    """The full commit id a revision names right now, or a JanusError."""
+    """The full commit id a revision names right now, or a JanusError.
+
+    `--verify` makes git answer with exactly one object id or fail, and
+    `--end-of-options` makes a revision that looks like an option a revision.
+    Without them `rev-parse` echoes an unknown option such as `--git-dir^{commit}`
+    and exits 0, so a gate bound the digest of that text, not of a commit. The
+    answer must also be a full hex object id, so nothing else is ever bound.
+    """
     repo = Path(repo).expanduser()
-    p = subprocess.run(
-        ["git", "-C", str(repo), "rev-parse", f"{rev}^{{commit}}"],
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    if p.returncode != 0:
-        raise JanusError(f"cannot bind: git could not resolve {rev!r} in {repo}")
-    return p.stdout.strip()
+    try:
+        p = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+             "--end-of-options", f"{rev}^{{commit}}"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise JanusError(f"cannot bind: git did not answer within 30s in {repo}") from e
+    except OSError as e:
+        # A missing git reached the caller as a FileNotFoundError traceback
+        # (independent review L4); `show` must read CANNOT VERIFY instead.
+        detail = e.strerror or type(e).__name__
+        raise JanusError(f"cannot bind: could not run git ({detail})") from e
+    sha = p.stdout.strip()
+    if p.returncode != 0 or not _GIT_OBJECT_ID.fullmatch(sha):
+        raise JanusError(f"cannot bind: git could not resolve {rev!r} to a commit in {repo}")
+    return sha
 
 
 def digest_git_object(repo: str | Path, rev: str) -> str:
@@ -180,25 +201,46 @@ def verify_binding(kind: str, locator: str, expected: str) -> tuple[bool | None,
     prints this verbatim; Janus states the drift and stops there, because
     enforcing it would put Janus in the permission path.
     """
+    if kind == "text":
+        return None, "inline text binding — nothing live to re-check"
+    if kind not in {"file", "git"}:
+        return None, f"unknown binding kind {kind!r}"
     try:
-        if kind == "file":
-            actual = digest_file(locator)
-        elif kind == "git":
-            repo, rev = locator.rsplit("@", 1)
-            actual = digest_git_object(repo, rev)
-        elif kind == "text":
-            return None, "inline text binding — nothing live to re-check"
-        else:
-            return None, f"unknown binding kind {kind!r}"
+        actual = live_digest(kind, locator, expected)
     except JanusError as e:
         return None, f"CANNOT VERIFY — {e}"
+    return compare_binding(expected, actual)
+
+
+BINDING_DRIFT = (
+    "BINDING NO LONGER MATCHES — the artifact changed since it was bound. "
+    "The binding still identifies the earlier bytes; it does not follow "
+    "later changes."
+)
+
+
+def compare_binding(expected: str, actual: str) -> tuple[bool, str]:
+    """Compare a digest already read with the one a binding expects."""
     if actual == expected:
         return True, "binding matches: the bound bytes are the live bytes"
-    return False, (
-        "BINDING NO LONGER MATCHES — the artifact changed since it was bound. "
-        "The binding still identifies the earlier bytes; it does not follow "
-        "later changes."
-    )
+    return False, BINDING_DRIFT
+
+
+def live_digest(kind: str, locator: str, stored: str) -> str:
+    """The digest the bound artifact has right now, in the form a ruling records.
+
+    Raises JanusError when the artifact cannot be read or the kind is unknown.
+    An inline text binding has nothing live to re-read, so its digest is the
+    one stored at raise time.
+    """
+    if kind == "file":
+        return digest_file(locator)
+    if kind == "git":
+        repo, rev = locator.rsplit("@", 1)
+        return digest_git_object(repo, rev)
+    if kind == "text":
+        return stored
+    raise JanusError(f"unknown binding kind {kind!r}")
 
 
 def binding_basis(gate: dict) -> tuple[str | None, str]:
@@ -1113,13 +1155,29 @@ def close_gate(
     conn: sqlite3.Connection, gate_id: str, *, state: str, reason: str, actor: str,
     option_id: str | None = None, rebind: bool = True,
     reason_codes: list[str] | None = None, counterfactual: str | None = None,
+    checked_sha256: str | None = None,
 ) -> dict:
-    """Write the one terminal event. The UNIQUE PK on rulings enforces 'never both'."""
+    """Write the one terminal event. The UNIQUE PK on rulings enforces 'never both'.
+
+    `checked_sha256` is the live digest the caller already compared with the
+    binding and showed the human. When it is given, the ruling records exactly
+    those bytes, and is refused, leaving the gate open, if the artifact no
+    longer has them when the ruling is written.
+    """
     if state not in TERMINAL_STATES:
         raise JanusError(f"state must be one of {', '.join(TERMINAL_STATES)}")
     gate = get_gate(conn, gate_id)
     if gate is None:
         raise JanusError(f"no such gate: {gate_id}")
+    if checked_sha256 is not None:
+        if not (state in RULED_STATES and gate["binding_sha256"]):
+            raise JanusError(
+                f"cannot record {state} against checked bytes: only an approved "
+                f"or refused ruling on a bound gate records bytes. Gate {gate_id} "
+                "remains open."
+            )
+        if not _SHA256_HEX.fullmatch(checked_sha256):
+            raise JanusError("checked_sha256 must be a full lowercase SHA-256 hex digest")
     if gate["ruling"] is not None:
         r = gate["ruling"]
         raise JanusError(
@@ -1141,9 +1199,21 @@ def close_gate(
     # drifted in between, the ruling honestly records the bytes actually ruled
     # on; the CLI warns before writing, and `show` reports later drift. Janus
     # records the binding and never enforces it.
+    #
+    # When the caller checked the bytes first, the artifact is hashed again
+    # here and must still be those bytes. Recording this second read without
+    # the comparison let a ruling bind bytes the drift check never saw: a file
+    # swapped between the two reads was approved with no warning (independent
+    # review H3, docs/evals/2026-12-02-independent-review.md).
     bound = digest_of_live(gate) if (
         rebind and state in RULED_STATES and gate["binding_sha256"]
     ) else None
+    if checked_sha256 is not None and bound is not None and bound != checked_sha256:
+        raise JanusError(
+            f"cannot record {state}: the bound artifact changed after it was "
+            f"checked (checked {checked_sha256[:16]}, now {bound[:16]}). The "
+            f"gate {gate_id} remains open. Review what is there now and rule again."
+        )
     if state in RULED_STATES and gate["binding_sha256"] and bound is None:
         if not rebind:
             raise JanusError(
@@ -1195,12 +1265,8 @@ def close_gate(
 
 def digest_of_live(gate: dict) -> str | None:
     try:
-        if gate["binding_kind"] == "file":
-            return digest_file(gate["binding_locator"])
-        if gate["binding_kind"] == "git":
-            repo, rev = gate["binding_locator"].rsplit("@", 1)
-            return digest_git_object(repo, rev)
-        return gate["binding_sha256"]
+        return live_digest(gate["binding_kind"], gate["binding_locator"],
+                           gate["binding_sha256"])
     except JanusError:
         return None
 
