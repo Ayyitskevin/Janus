@@ -1,5 +1,6 @@
 """File publication through the same CLI and read-only export used by operators."""
 
+import errno
 import json
 import os
 import sqlite3
@@ -53,11 +54,13 @@ def test_output_selectors_and_atomic_private_replacement(ledger, export, tmp_pat
         expected = export(*selector, db=db)
         assert expected == stable_export.export_gates(db, gate if selector else None) + b"\n"
         assert export(*selector, "--output", "-", db=db) == expected
+        force = []
         if delivery.exists():
             delivery.chmod(0o644)
+            force = ["--force"]  # replacing an existing file is explicit
         old_mode = os.umask(0)
         try:
-            assert export(*selector, "--output", delivery, db=db) == b""
+            assert export(*selector, "--output", delivery, *force, db=db) == b""
         finally:
             os.umask(old_mode)
         assert delivery.read_bytes() == expected
@@ -65,7 +68,7 @@ def test_output_selectors_and_atomic_private_replacement(ledger, export, tmp_pat
 
     with delivery.open("rb") as old_reader:
         complete = export(db=db)
-        assert export("--output", delivery, db=db) == b""
+        assert export("--output", delivery, "--force", db=db) == b""
         assert old_reader.read() == expected and complete != expected
         assert delivery.read_bytes() == complete
 
@@ -86,7 +89,9 @@ def test_producer_receipt_selectors_share_v1_bytes_and_pins(ledger, export, tmp_
     expected = export(gate, db=db)
     digest = json.loads(expected)["integrity"]["document_sha256"]
     for selector in ([gate], ["--request-id", "saved-key"]):
-        out = export(*selector, "--output", "./-", "--receipt-json", "--receipt-json", db=db)
+        force = ["--force"] if Path("-").exists() else []
+        out = export(*selector, "--output", "./-", "--receipt-json", "--receipt-json",
+                     *force, db=db)
         assert out.endswith(b"\n") and len(out.splitlines()) == 1
         assert json.loads(out) == {"gate_id": gate, "document_sha256": digest}
         artifact = Path("-")
@@ -140,7 +145,8 @@ def test_receipt_argument_or_lookup_failure_preserves_prior_file(ledger, export,
         (db, ["--request-id", "unknown", "--output", delivery]),
         (missing, [gate, "--output", delivery]),
     ):
-        export(*args, "--receipt-json", db=source, status=2)
+        force = ["--force"] if delivery in args else []
+        export(*args, "--receipt-json", *force, db=source, status=2)
         assert delivery.read_bytes() == previous and not other.exists()
     assert not missing.parent.exists()
 
@@ -168,12 +174,13 @@ def test_receipts_follow_their_own_publication_when_another_writer_replaces_it(
             core.close_gate(conn, gate, state="refused", reason="Hold delivery.", actor="owner")
         with monkeypatch.context() as patch:
             patch.setattr(os, "replace", real_replace)
-            second_receipts.append(export(gate, "--output", delivery, "--receipt-json", db=db))
+            second_receipts.append(export(gate, "--output", delivery, "--receipt-json",
+                                          "--force", db=db))
 
     monkeypatch.setattr(stable_export, "read_snapshot", count_snapshot)
     monkeypatch.setattr(os, "replace", publish_competitor)
     first = json.loads(export("--request-id", "saved-key", "--output", delivery,
-                              "--receipt-json", db=db))
+                              "--receipt-json", "--force", db=db))
     assert len(second_receipts) == 1
     second = json.loads(second_receipts[0])
     assert len(snapshots) == 2
@@ -210,7 +217,7 @@ def test_receipt_stream_failure_reports_committed_file(ledger, export, tmp_path,
             receiver.close()
         result = subprocess.run(
             [*python, "-m", "janus.cli", "--db", str(db), "export", gate,
-             "--output", str(delivery), "--receipt-json"],
+             "--output", str(delivery), "--receipt-json", "--force"],
             cwd=Path(__file__).resolve().parents[1] / "src",
             stdout=pipe, stderr=subprocess.PIPE, timeout=10,
         )
@@ -229,10 +236,11 @@ def test_failed_recovery_leaves_delivery_and_missing_paths_alone(ledger, export,
     if prior:
         delivery.write_bytes(b"previous delivery")
     missing = tmp_path / "missing ledger" / "janus.db"
-    assert b"no Janus ledger" in export("--output", delivery, db=missing, status=2)
+    force = ["--force"] if prior else []  # reach the lookup failure, not the refusal
+    assert b"no Janus ledger" in export("--output", delivery, *force, db=missing, status=2)
     assert not missing.parent.exists()
     assert b"no gate for request" in export("--request-id", "unknown", "--output", delivery,
-                                            db=db, status=2)
+                                            *force, db=db, status=2)
     export("--output", out / "absent\x1b[2J" / "decision", db=db, status=2)
     assert list(out.iterdir()) == ([delivery] if prior else [])
     if prior:
@@ -351,7 +359,16 @@ def test_staging_name_remains_distinct_until_commit(ledger, tmp_path, export, mo
         commits.append(target)
         return real_replace(source, target, **kwargs)
 
+    real_link = os.link
+
+    def observe_link(source, target, **kwargs):
+        assert ("-" in source) != ("-" in target)
+        assert not (tmp_path / target).exists()
+        commits.append(target)
+        return real_link(source, target, **kwargs)
+
     monkeypatch.setattr(os, "replace", observe)
+    monkeypatch.setattr(os, "link", observe_link)
     assert export("--output", tmp_path / destination, db=db) == b""
     assert commits == [destination]
 
@@ -434,10 +451,80 @@ def test_publisher_io_errors_preserve_delivery_and_clean_only_its_temp(
                 fail()
 
     if stage == "replace":
+        # The commit step: link() publishes a new file, replace() an existing one.
         monkeypatch.setattr(os, "replace", fail)
+        monkeypatch.setattr(os, "link", fail)
     else:
         monkeypatch.setattr(os, "fdopen", FaultyWriter)
     args = [gate, "--receipt-json"] if receipt else []
+    if prior:
+        args.append("--force")
     error = export(*args, "--output", destination, db=db, status=2)
     assert f"injected {stage} error".encode() in error
     assert {path: path.read_bytes() for path in destination.parent.iterdir()} == before
+
+
+# ------------------------------------------------- no silent replacement ----
+# Independent review L1 (docs/evals/2026-12-02-independent-review.md):
+# `export --output` replaced whatever file was at the destination.
+def _staged(directory: Path) -> list[Path]:
+    return [p for p in directory.iterdir() if p.name.startswith(".janus")]
+
+
+def test_an_existing_file_is_never_replaced_without_force(ledger, export, tmp_path):
+    db, gate = ledger
+    delivery = tmp_path / "notes.json"
+    delivery.write_bytes(b"the operator's own file")
+
+    error = export(gate, "--output", delivery, db=db, status=2)
+
+    assert b"already exists; nothing was written. Pass --force" in error
+    assert delivery.read_bytes() == b"the operator's own file"
+    assert not _staged(tmp_path)
+
+    assert export(gate, "--output", delivery, "--force", db=db) == b""
+    assert delivery.read_bytes() == export(gate, db=db)
+
+
+def test_a_file_that_appears_during_export_is_not_replaced(ledger, export, tmp_path,
+                                                           monkeypatch):
+    """The existence check is early; link() is the atomic guard behind it."""
+    db, gate = ledger
+    delivery = tmp_path / "decision.json"
+    real_export = stable_export.export_gates
+
+    def another_writer_arrives(*args, **kwargs):
+        result = real_export(*args, **kwargs)
+        delivery.write_bytes(b"written meanwhile")
+        return result
+
+    monkeypatch.setattr(stable_export, "export_gates", another_writer_arrives)
+    error = export(gate, "--output", delivery, db=db, status=2)
+
+    assert b"already exists" in error
+    assert delivery.read_bytes() == b"written meanwhile"
+    assert not _staged(tmp_path)
+
+
+def test_a_filesystem_without_hard_links_asks_for_force(ledger, export, tmp_path,
+                                                        monkeypatch):
+    db, gate = ledger
+    delivery = tmp_path / "decision.json"
+
+    def no_links(*args, **kwargs):
+        raise OSError(errno.EPERM, "Operation not permitted")
+
+    monkeypatch.setattr(os, "link", no_links)
+    error = export(gate, "--output", delivery, db=db, status=2)
+
+    assert b"cannot publish without replacing" in error and b"--force" in error
+    assert not delivery.exists() and not _staged(tmp_path)
+    assert export(gate, "--output", delivery, "--force", db=db) == b""
+    assert delivery.read_bytes() == export(gate, db=db)
+
+
+@pytest.mark.parametrize("output", [[], ["--output", "-"]], ids=["stdout", "dash"])
+def test_force_applies_only_to_a_file(ledger, export, output):
+    db, gate = ledger
+    assert b"--force applies only to --output FILE" in export(
+        gate, *output, "--force", db=db, status=2)
