@@ -11,6 +11,7 @@ import argparse
 import io
 import json
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -32,6 +33,77 @@ KIND_HELP = (
     "the owner may rule) | taste (design call with no dominant answer) | "
     "resource (only the human can supply it)"
 )
+
+
+_NAMED_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t"}
+
+
+def _escape(match) -> str:
+    char = match.group()
+    if char in _NAMED_ESCAPES:
+        return _NAMED_ESCAPES[char]
+    code = ord(char)
+    return f"\\x{code:02x}" if code < 0x100 else f"\\u{code:04x}"
+
+
+def _shown(text) -> str:
+    """Ledger, environment or model text as one inert line.
+
+    Terminal controls, bidi controls and line breaks become visible escapes;
+    every other character, non-ASCII included, is shown as written. Without
+    this a question carrying ESC[2K displayed as a different question, and a
+    consumer carrying a newline printed a fake ruling line (review M1).
+    """
+    return core.UNSAFE_LINE_TEXT.sub(_escape, str(text))
+
+
+def _display(value):
+    """A copy of a ledger record in which every string is safe to print."""
+    if isinstance(value, str):
+        return _shown(value)
+    if isinstance(value, dict):
+        return {key: _display(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_display(item) for item in value]
+    return value
+
+
+class _TerminalSafe(io.TextIOBase):
+    """Escape every control but line feed and tab on its way to the terminal.
+
+    Janus prints no terminal escapes of its own, so anything else that reaches
+    stdout or stderr came from the ledger, the environment, a check or a model
+    and is shown, not obeyed. This backs up `_display`, which escapes line
+    breaks inside ledger fields; a renderer that forgets it can then still
+    misplace a line but can no longer repaint the screen.
+    """
+
+    def __init__(self, stream):
+        self._stream = stream
+
+    def write(self, text: str) -> int:
+        self._stream.write(core.UNSAFE_TEXT.sub(_escape, text))
+        return len(text)
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def isatty(self) -> bool:
+        return self._stream.isatty()
+
+    def fileno(self) -> int:
+        return self._stream.fileno()
+
+    def close(self) -> None:
+        """The wrapped stream belongs to the caller; closing the view keeps it open."""
+
+    @property
+    def encoding(self):
+        return getattr(self._stream, "encoding", None)
+
+    @property
+    def errors(self):
+        return getattr(self._stream, "errors", None)
 
 
 def _fmt_gate_line(g: dict) -> str:
@@ -79,12 +151,12 @@ def cmd_raise(a, conn) -> int:
         print(json.dumps(recorded or core.get_gate(conn, gid), indent=2, default=str))
     else:
         if recorded:
-            print(f"{gid}  [{recorded['state']}]  raised by {recorded['raised_by']}")
+            print(f"{gid}  [{recorded['state']}]  raised by {_shown(recorded['raised_by'])}")
         else:
-            print(f"raised {gid}  ({a.kind}, by {actor})")
+            print(f"raised {gid}  ({a.kind}, by {_shown(actor)})")
         if binding:
-            print(f"  bound to {binding.kind}:{binding.locator} @ {binding.sha256[:12]}")
-        print(f"  consumer: {a.consumer}")
+            print(f"  bound to {binding.kind}:{_shown(binding.locator)} @ {binding.sha256[:12]}")
+        print(f"  consumer: {_shown(a.consumer)}")
 
     if recorded is None or recorded["state"] == "open":
         _raise_advice(
@@ -121,7 +193,7 @@ def cmd_list(a, conn) -> int:
         print(f"no {state} gates")
         return 0
     print(f"{len(gates)} {state} gate(s)\n")
-    for g in gates:
+    for g in map(_display, gates):
         print(_fmt_gate_line(g))
         print(f"    waiting on: {g['consumer']}   raised {g['raised_at'][:10]} by {g['raised_by']}")
         if g["horizon"]:
@@ -139,7 +211,7 @@ def cmd_list_unmeasured_delivery(a) -> int:
         print("No approved gates lack a delivery check.")
     else:
         print(f"{len(gates)} approved gate(s) with unmeasured delivery\n")
-        for g in gates:
+        for g in map(_display, gates):
             print(f"{g['id']}  {g['question']}")
             for option in g["options"]:
                 if option["option_id"] == g["ruling"]["option_id"]:
@@ -155,6 +227,8 @@ def cmd_show(a, conn) -> int:
     if a.json:
         print(json.dumps(g, indent=2, default=str))
         return 0
+    # Print from an escaped copy; decide from the record itself.
+    raw, g = g, _display(g)
     print(f"{g['id']}  [{g['state']}]  kind={g['kind']}")
     print(f"\n  {g['question']}\n")
     print(f"  raised    {g['raised_at']} by {g['raised_by']}")
@@ -196,11 +270,11 @@ def cmd_show(a, conn) -> int:
     if g["binding_sha256"]:
         print(f"\n  binding   {g['binding_kind']}:{g['binding_locator']}")
         print(f"            raised @ {g['binding_sha256'][:16]}")
-        expected, basis = core.binding_basis(g)
+        expected, basis = core.binding_basis(raw)
         if basis == "ruling":
             print(f"            ruling @ {expected[:16]}")
         binding_ok, sentence = core.verify_binding(
-            g["binding_kind"], g["binding_locator"], expected)
+            raw["binding_kind"], raw["binding_locator"], expected)
         if binding_ok is True:
             print(f"            current {basis}-time bytes match — {sentence}")
         elif binding_ok is None:
@@ -209,7 +283,7 @@ def cmd_show(a, conn) -> int:
             when = "THE RULING" if basis == "ruling" else "THE GATE WAS RAISED"
             print(f"            BINDING CHANGED SINCE {when} — {sentence}")
             if g["state"] == "approved":
-                delivery = core.latest_delivery_observation(conn, g["id"])
+                delivery = core.latest_delivery_observation(conn, raw["id"])
                 if delivery and delivery["exit_code"] == 0:
                     print("            A post-ruling delivery check later reported success. "
                           "That supports an approved effect, but it does not identify "
@@ -247,7 +321,7 @@ def cmd_show(a, conn) -> int:
                 print(f"            would change if: {feedback['counterfactual']}")
     if g["state"] == "approved":
         print("\n  delivery  ", end="")
-        delivery = core.latest_delivery_observation(conn, g["id"])
+        delivery = core.latest_delivery_observation(conn, raw["id"])
         if not g["effective_delivery_check"]:
             print("unmeasured — this gate carries no delivery check")
         elif delivery is None:
@@ -263,10 +337,7 @@ def cmd_show(a, conn) -> int:
     if g["observations"]:
         print("\n  recent observations:")
         for o in g["observations"]:
-            if o["kind"] == "delivery":
-                verdict = "check passed" if o["exit_code"] == 0 else "not confirmed"
-            else:
-                verdict = "occurred" if o["exit_code"] == 0 else "not yet"
+            verdict = core.check_verdict(o["kind"], o["exit_code"])
             print(f"    {o['at']} {o['kind']}: exit={o['exit_code']} ({verdict})")
     return 0
 
@@ -540,7 +611,7 @@ def cmd_context(a, conn) -> int:
     )
     print(
         f"recorded decision context #{snapshot['event_id']} for {a.gate_id} "
-        f"@ {snapshot['context_sha256'][:16]} (by {actor})"
+        f"@ {snapshot['context_sha256'][:16]} (by {_shown(actor)})"
     )
     print("  unspecified facts remain unknown; unknown never means safe")
     return 0
@@ -574,8 +645,8 @@ def cmd_predict(a, conn) -> int:
         f"shadow prediction #{prediction['event_id']} for {a.gate_id}: "
         f"{prediction['verdict']}"
     )
-    print(f"  reasons: {', '.join(prediction['reason_codes'])}")
-    print(f"  {prediction['summary']}")
+    print(f"  reasons: {_shown(', '.join(prediction['reason_codes']))}")
+    print(f"  {_shown(prediction['summary'])}")
     print("  SHADOW ONLY — gate state is unchanged; this grants no execution authority")
     return 0
 
@@ -636,39 +707,63 @@ def _close(a, conn, state: str, reason: str) -> int:
     g = core.get_gate(conn, a.gate_id)
     if g is None:
         raise JanusError(f"no such gate: {a.gate_id}")
+    expected = getattr(a, "expect_sha256", None)
+    if expected is not None:
+        expected = expected.strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected):
+            raise JanusError("--expect-sha256 takes a full 64-character SHA-256 hex digest")
+        if not g["binding_sha256"]:
+            raise JanusError(
+                f"gate {a.gate_id} has no binding, so --expect-sha256 has no bytes "
+                "to check. The gate remains open."
+            )
     # Warn BEFORE writing when the bytes drifted — the human should know what
-    # they are actually ruling on.
+    # they are actually ruling on. The artifact is read ONCE here, and that
+    # digest is the one compared, shown and recorded; core.close_gate refuses
+    # the ruling if the artifact no longer has it when the ruling is written.
+    checked = None
     if state in core.RULED_STATES and g["binding_sha256"]:
-        ok, sentence = core.verify_binding(
-            g["binding_kind"], g["binding_locator"], g["binding_sha256"])
-        if ok is False:
-            print(f"warning: {sentence}", file=sys.stderr)
-            if not a.yes:
-                raise JanusError(
-                    "refusing to rule on drifted bytes without --yes. The gate "
-                    "was raised against different content; confirm you have "
-                    "reviewed what is there now."
-                )
-        elif ok is None and g["binding_kind"] != "text":
+        try:
+            checked = core.live_digest(
+                g["binding_kind"], g["binding_locator"], g["binding_sha256"])
+        except JanusError as e:
             # A refusal here protects Janus's own record contract; it does not
             # answer whether any consumer may act. Persisting an approved or
             # refused ruling with no digest would violate invariant 2 and leave
             # a record that can never be re-checked. The core and migration also
             # enforce this so a caller cannot bypass the CLI.
             raise JanusError(
-                f"refusing to rule while the binding is unverifiable: {sentence}. "
+                f"refusing to rule while the binding is unverifiable: CANNOT VERIFY — {e}. "
                 "A ruling must record the bytes ruled on. Restore the artifact, "
                 "or supersede and re-raise the gate with a readable binding."
+            ) from e
+        if expected is not None and checked != expected:
+            raise JanusError(
+                f"refusing to rule: the bound artifact is not the bytes you reviewed "
+                f"(--expect-sha256 {expected[:16]}, live {checked[:16]}). The gate "
+                "remains open."
             )
+        ok, sentence = core.compare_binding(g["binding_sha256"], checked)
+        if ok is False:
+            print(f"warning: {sentence}", file=sys.stderr)
+            # A matching --expect-sha256 names the exact bytes reviewed, which
+            # is a stronger confirmation than --yes.
+            if not a.yes and expected is None:
+                raise JanusError(
+                    "refusing to rule on drifted bytes without --yes. The gate "
+                    "was raised against different content; confirm you have "
+                    "reviewed what is there now."
+                )
     g = core.close_gate(conn, a.gate_id, state=state, reason=reason, actor=actor,
                         option_id=getattr(a, "option", None),
                         reason_codes=getattr(a, "reason_code", None),
-                        counterfactual=getattr(a, "counterfactual", None))
+                        counterfactual=getattr(a, "counterfactual", None),
+                        checked_sha256=checked)
     if getattr(a, "json", False):
         print(json.dumps(g, indent=2, default=str))
         print("  " + _CLOSING_NOTE[g["state"]], file=sys.stderr)
         return 0
-    print(f"{a.gate_id} is now {g['state']} (by {actor})")
+    print(f"{a.gate_id} is now {g['state']} (by {_shown(actor)})")
     if g["ruling"] and g["ruling"]["bound_sha256"]:
         print(f"  ruled on bytes @ {g['ruling']['bound_sha256'][:16]}")
     print("  " + _CLOSING_NOTE[g["state"]])
@@ -747,13 +842,10 @@ def cmd_check(a, conn) -> int:
         core.seat_actor(a.seat),
         expected_command=command,
     )
-    if a.kind == "delivery":
-        verdict = "check reported success" if result["exit_code"] == 0 else "not confirmed"
-    else:
-        verdict = "occurred" if result["exit_code"] == 0 else "not yet"
+    verdict = core.check_verdict(a.kind, result["exit_code"])
     print(f"{a.kind} check: exit={result['exit_code']} ({verdict})")
     if result["output"]:
-        print(f"  {result['output'].strip()[:180]}")
+        print(f"  {_shown(result['output'].strip())[:180]}")
     print("  Recorded as an observation. Observations never change a gate's state.")
     return 0
 
@@ -772,12 +864,12 @@ def cmd_check(a, conn) -> int:
 # fine — so it sorts above the gate that proved it can wait.
 _DECAY_RANK = {"landed": 0, "broken": 1, "unchecked": 1, "unmeasured": 1, "not yet": 2}
 
-# A check that timed out or could not be found did not measure anything. Both
-# would otherwise land in "not yet", the ONE tier that means "measured, and
-# there is still slack" — turning a broken check into evidence of safety, which
-# is the most expensive possible way to be wrong here. 127 is the shell's
-# "command not found"; 124 is core.TIMEOUT_EXIT.
-_BROKEN_EXITS = (core.TIMEOUT_EXIT, 127)
+# A check that timed out, could not be found or run, or was interrupted did not
+# measure anything. Each would otherwise land in "not yet", the ONE tier that
+# means "measured, and there is still slack" — turning a broken check into
+# evidence of safety, which is the most expensive possible way to be wrong
+# here. core.BROKEN_EXITS names them.
+_BROKEN_EXITS = tuple(core.BROKEN_EXITS)
 
 
 def _decay_evidence(conn, g: dict) -> tuple[str, dict | None]:
@@ -988,7 +1080,7 @@ def cmd_board(a, conn) -> int:
 
     output = [summary, ""]
     for r in rows[:shown]:
-        g = r["g"]
+        g = _display(r["g"])
         age = r["age"] + ("!" if r["overdue"] else "")
         observed = "observed" if r["observation"] else ""
         observed_age = _age(r["observation"]["at"])[1] if r["observation"] else ""
@@ -1012,7 +1104,7 @@ def cmd_board(a, conn) -> int:
             f"  PROMISED, NOT DELIVERED — {len(promised)} approved, still waiting to land"
         )
         for r in promised[:shown_p]:
-            g = r["g"]
+            g = _display(r["g"])
             observed = "observed" if r["observation"] else ""
             observed_age = _age(r["observation"]["at"])[1] if r["observation"] else ""
             output.append(
@@ -1162,7 +1254,7 @@ def cmd_stats(a, conn) -> int:
           f"  ({_fmt_duration(d['window_seconds'])} of ledger)")
     print(f"\nRAISED      {d['raised']}")
     for seat, n in d["raised_by_seat"].items():
-        print(f"  {seat:<24}{_pct(n, d['raised'])}")
+        print(f"  {_shown(seat):<24}{_pct(n, d['raised'])}")
     # No extrapolation. Refused BY NAME so the absence reads as a decision.
     if d["window_seconds"] < 7 * 86400:
         print("  per week                not reported — the ledger is "
@@ -1254,13 +1346,50 @@ def cmd_revise_check(a, conn) -> int:
     prior = before[f"effective_{a.kind}_check"]
     g = core.revise_check(conn, a.gate_id, a.kind, a.command,
                           core.seat_actor(a.seat), a.reason)
-    print(f"{a.gate_id}: {a.kind} check revised (by {core.seat_actor(a.seat)})")
+    print(f"{a.gate_id}: {a.kind} check revised (by {_shown(core.seat_actor(a.seat))})")
     print(f"  now: {g[f'effective_{a.kind}_check']}")
     print(f"  was: {prior or '(none — this gate had no check)'}")
     print("  Nothing was overwritten. The original stays on the gate, this "
           "revision is a new row,\n  and `janus show` prints both. A revision "
           "changes no state and touches no ruling.")
     return 0
+
+
+def _append_only_probe(conn, actor: str) -> list[tuple[str, str | None]]:
+    """Try UPDATE, DELETE and INSERT OR REPLACE on a fresh audit row.
+
+    Each result is ``(label, None)`` when a Janus trigger refused it, or
+    ``(label, why)`` when it did not. Only a Janus refusal counts as
+    enforcement: a lock or a full disk is a failure to prove, not a proof.
+    """
+    results: list[tuple[str, str | None]] = []
+    try:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        probe_id = core.audit(conn, actor, "doctor", None, "append-only probe")
+        attempts = (
+            ("UPDATE", "UPDATE audit_events SET verb = 'tampered' WHERE id = ?"),
+            ("DELETE", "DELETE FROM audit_events WHERE id = ?"),
+            ("INSERT OR REPLACE",
+             "INSERT OR REPLACE INTO audit_events (id, at, actor, verb)"
+             " VALUES (?, 'tampered', 'tampered', 'tampered')"),
+        )
+        for label, sql in attempts:
+            try:
+                conn.execute(sql, (probe_id,))
+            except sqlite3.DatabaseError as exc:
+                refused_by_janus = "janus:" in str(exc)
+                results.append((label, None if refused_by_janus else
+                                f"{label} on audit_events failed for another reason: {exc}"))
+            else:
+                results.append((label, f"an {label} on audit_events was accepted"))
+    except sqlite3.Error as exc:
+        results.append(("probe", f"could not run the append-only probe: {exc}"))
+    finally:
+        if conn.in_transaction:
+            conn.rollback()
+    return results
 
 
 def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
@@ -1296,27 +1425,23 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
     # able to pass vacuously. An UPDATE matching zero rows never fires a BEFORE
     # UPDATE trigger, so on an empty ledger the naive check "no exception means
     # broken" silently proves nothing. Write a probe row first, then attempt to
-    # mutate that exact row.
-    core.audit(conn, core.seat_actor(getattr(a, "seat", None)), "doctor",
-               None, "append-only probe")
-    conn.commit()
-    probe_id = conn.execute("SELECT MAX(id) AS id FROM audit_events").fetchone()["id"]
-    try:
-        conn.execute("UPDATE audit_events SET verb = 'tampered' WHERE id = ?", (probe_id,))
-        conn.commit()
-        print("append-only FAILED — an UPDATE on audit_events was accepted")
-        problems += 1
-    except Exception:
-        conn.rollback()
-        print("append-only enforced (UPDATE on a real row refused by trigger)")
-    try:
-        conn.execute("DELETE FROM audit_events WHERE id = ?", (probe_id,))
-        conn.commit()
-        print("append-only FAILED — a DELETE on audit_events was accepted")
-        problems += 1
-    except Exception:
-        conn.rollback()
-        print("append-only enforced (DELETE on a real row refused by trigger)")
+    # mutate that exact row — inside a transaction that is always rolled back,
+    # so the proof leaves nothing behind in the ledger it is checking.
+    for label, outcome in _append_only_probe(conn, core.seat_actor(getattr(a, "seat", None))):
+        if outcome is None:
+            print(f"append-only enforced ({label} on a real row refused by trigger)")
+        else:
+            print(f"append-only FAILED — {outcome}")
+            problems += 1
+    # The probe touches one table; the triggers guard all of them. A dropped
+    # or rewritten trigger is invisible to the probe, so compare the trigger set
+    # with the packaged migrations that created it.
+    trigger_findings = core.trigger_findings(conn)
+    for finding in trigger_findings:
+        print(f"triggers    FAILED — {finding}")
+    problems += len(trigger_findings)
+    if not trigger_findings:
+        print("triggers    match the packaged migrations")
     open_gates = core.list_gates(conn, state="open")
     print(f"open gates  {len(open_gates)}")
     drifted = 0
@@ -1354,7 +1479,7 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
         print(f"unverifiable {unverifiable} actionable gate(s) whose binding cannot be "
               "checked at all — unknown, which is not the same as fine")
     seat = core.seat_actor(getattr(a, "seat", None))
-    print(f"attribution writes will be attributed to {seat}")
+    print(f"attribution writes will be attributed to {_shown(seat)}")
     print("\nJanus records decision authority; it does not grant execution authority.")
     return 1 if problems else 0
 
@@ -1504,6 +1629,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     d.add_argument("--option", help="required when the gate offers options")
     d.add_argument("--yes", action="store_true", help="rule even though bytes drifted")
+    d.add_argument(
+        "--expect-sha256",
+        metavar="DIGEST",
+        help="the SHA-256 of the bound bytes you reviewed (sha256sum of a bound file); "
+             "refuse unless the artifact still has it",
+    )
     d.add_argument("--json", action="store_true",
                    help="print the closed gate as JSON; the closing note goes to stderr")
     d.set_defaults(fn=cmd_decide)
@@ -1558,9 +1689,43 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+# Commands that only read the ledger. Inside a stored check (core.READ_ONLY_ENV)
+# every other command is refused: a check observes, and must not be able to
+# record a ruling under the operator's name (independent review L2).
+_READ_COMMANDS = frozenset(
+    {"list", "show", "export", "verify-export", "board", "stats", "shadow-report"}
+)
+
+
+def _refuse_writes_inside_a_check(args) -> None:
+    if not os.environ.get(core.READ_ONLY_ENV):
+        return
+    if args.cmd in _READ_COMMANDS and not getattr(args, "check", False):
+        return
+    raise JanusError(
+        f"refusing to run `{args.cmd}` inside a stored check ({core.READ_ONLY_ENV} "
+        "is set). A check observes; it never writes to the ledger."
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    streams = sys.stdout, sys.stderr
+    sys.stdout, sys.stderr = (
+        None if stream is None else _TerminalSafe(stream) for stream in streams
+    )
     try:
+        args = build_parser().parse_args(argv)
+        if args.cmd in ("export", "verify-export"):
+            # Their output is byte-exact evidence; it is written unaltered.
+            sys.stdout, sys.stderr = streams
+        return _run(args)
+    finally:
+        sys.stdout, sys.stderr = streams
+
+
+def _run(args) -> int:
+    try:
+        _refuse_writes_inside_a_check(args)
         if args.cmd in ("export", "verify-export"):
             return args.fn(args)
         if args.cmd == "list" and args.unmeasured_delivery:
