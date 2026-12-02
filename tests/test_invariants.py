@@ -103,6 +103,8 @@ def test_storage_privacy_reports_broad_modes_symlinks_and_hardlinks(tmp_path):
     conn.close()
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="root-owned paths are trusted; needs an unprivileged process")
 def test_storage_privacy_reports_missing_owner_type_and_rollback_journal(
     tmp_path, monkeypatch
 ):
@@ -286,8 +288,15 @@ def test_fstat_failure_retains_a_private_file_and_returns_a_storage_refusal(
     tmp_path, monkeypatch
 ):
     db = tmp_path / "fstat.db"
+    real_fstat = os.fstat
 
     def refuse_fstat(descriptor):
+        # ``core.os`` is the process-wide ``os`` module, so refuse only Janus's
+        # own call: pytest's output capture also calls ``os.fstat`` while this
+        # patch is active (pytest 9.2), and refusing that fails the harness,
+        # not Janus.
+        if sys._getframe(1).f_globals.get("__name__") != core.__name__:
+            return real_fstat(descriptor)
         raise OSError(errno.EIO, "test fstat refusal")
 
     monkeypatch.setattr(core.os, "fstat", refuse_fstat)
@@ -559,6 +568,8 @@ def test_doctor_reports_wrong_type_before_opening_sqlite(tmp_path):
     assert "checks skipped" in sidecar_result.stdout
 
 
+@pytest.mark.skipif(not hasattr(os, "geteuid") or os.geteuid() == 0,
+                    reason="root bypasses directory permissions; needs an unprivileged process")
 def test_doctor_reports_inaccessible_storage_without_a_traceback(tmp_path):
     directory = tmp_path / "private"
     db = directory / "janus.db"
