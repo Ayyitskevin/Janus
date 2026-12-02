@@ -148,7 +148,8 @@ human ruled" and counted by `shadow-report` and `stats` as a human label
 (independent review H2). Identity now comes from the effective uid's account,
 which a caller cannot change without another account's credentials. A ruling
 recorded as `<user>+<seat>` was relayed by that seat: `decide` and `show` say
-so, and it is never counted as a human label. A ruling with no seat is the OS
+so, and it is never counted as a human label. Any `+` in the recorded actor
+counts, even after a malformed seat another writer stored. A ruling with no seat is the OS
 user's own. Janus still cannot tell a person at a terminal from an agent that
 runs as the same user without declaring a seat; attribution names the account
 that wrote the row, not who decided. Export v1 marks every approved or refused

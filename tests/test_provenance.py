@@ -81,10 +81,18 @@ def test_an_account_without_a_name_is_named_by_its_uid(monkeypatch):
 
 @pytest.mark.parametrize("actor,seat", [
     ("kevin", None), ("kevin+codex", "codex"), ("kevin+claude.code", "claude.code"),
-    ("kevin+NOT A SEAT", None), (None, None), ("", None),
+    # Seats Janus would never write still mean "not a human label".
+    ("kevin+NOT A SEAT", "NOT A SEAT"), ("kevin+codex\n", "codex\n"),
+    ("kevin+Codex", "Codex"), ("kevin+", "(unnamed)"),
+    (None, None), ("", None),
 ])
 def test_relaying_seat(actor, seat):
     assert core.relaying_seat(actor) == seat
+
+
+@pytest.mark.parametrize("actor", ["kevin+codex\n", "kevin+Codex", "kevin+", "a+b+c"])
+def test_any_seat_marker_keeps_a_ruling_out_of_human_labels(actor):
+    assert not core.is_human_label({"state": "approved", "ruled_by": actor})
 
 
 # --------------------------------------------------------------- display ----

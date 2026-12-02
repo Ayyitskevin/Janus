@@ -113,11 +113,17 @@ def relaying_seat(actor: str | None) -> str | None:
     seat. Janus cannot tell whether a human made that decision and the agent
     relayed it, or the agent made it, so it is shown as relayed and never
     counted as a human label. A ruling with no seat is the OS user's own.
+
+    Any `+` in the actor means relayed, whether or not the text after it is a
+    valid seat label. `seat_actor` never writes a malformed seat, so one can
+    only come from another writer, and the safe reading of an actor Janus did
+    not write is "not a human label". (Validating the seat instead let
+    `kevin+codex\n` read as relayed and `kevin+Codex` as human.) An OS account
+    whose own name contains `+` therefore records no human labels.
     """
     if not actor or "+" not in actor:
         return None
-    seat = actor.rpartition("+")[2]
-    return seat if _SEAT_RE.match(seat) else None
+    return actor.rpartition("+")[2] or "(unnamed)"
 
 
 def is_human_label(ruling: dict | None) -> bool:
