@@ -30,6 +30,34 @@ _SEAT_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,31}$")
 _REQUEST_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,127}")
 _CONTEXT_TOKEN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _REASON_CODE_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+
+# Text a human reads must not be able to repaint, reorder or split what they
+# see: C0 and C1 controls (ESC starts every terminal escape; CR and line
+# breaks fake a line), DEL, bidi controls and Unicode line/paragraph
+# separators. Independent review M1 (docs/evals/2026-12-02-independent-review.md)
+# rewrote a question in place with ESC[2K and printed a fake ruling line from
+# a consumer carrying a newline. Prose may span lines where noted; nothing
+# may carry the rest.
+_BIDI_AND_SEPARATORS = "\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069\u2028\u2029"
+UNSAFE_LINE_TEXT = re.compile(f"[\x00-\x1f\x7f-\x9f{_BIDI_AND_SEPARATORS}]")
+UNSAFE_TEXT = re.compile(f"[\x00-\x08\x0b-\x1f\x7f-\x9f{_BIDI_AND_SEPARATORS}]")
+
+
+def refuse_control_text(field: str, value: str | None, *, multiline: bool = False) -> None:
+    """Refuse text a terminal would act on instead of show.
+
+    `multiline` allows line feeds and tabs (a reason or an option's detail);
+    everything else, carriage returns included, is refused in every field.
+    """
+    if value is None:
+        return
+    found = (UNSAFE_TEXT if multiline else UNSAFE_LINE_TEXT).search(value)
+    if found:
+        raise JanusError(
+            f"{field} contains the control character {ascii(found.group())[1:-1]}. "
+            "Text a human reads may not carry terminal controls, bidi controls"
+            + (" or carriage returns." if multiline else " or line breaks.")
+        )
 DECISION_CONTEXT_SCHEMA = "janus.decision-context.v1"
 DECISION_CONTEXT_EVENT_SCHEMA = "janus.decision-context-event.v1"
 DECISION_FEEDBACK_SCHEMA = "janus.decision-feedback.v1"
@@ -1033,6 +1061,7 @@ def _feedback_values(
         counterfactual = " ".join(counterfactual.split())
         if not counterfactual or len(counterfactual) > 500:
             raise JanusError("counterfactual must be 1-500 characters")
+        refuse_control_text("counterfactual", counterfactual)
     return codes, counterfactual
 
 
@@ -1104,6 +1133,15 @@ def raise_gate(
             "them is evidence the enum is wrong: raise that as a finding."
         )
     question = " ".join(question.split())
+    refuse_control_text("question", question)
+    refuse_control_text("decay", decay, multiline=True)
+    refuse_control_text("consumer", consumer)
+    refuse_control_text("horizon", horizon)
+    refuse_control_text("cites", cites)
+    for opt in options or ():
+        refuse_control_text("option id", opt["id"])
+        refuse_control_text("option label", opt["label"])
+        refuse_control_text("option detail", opt.get("detail"), multiline=True)
     if len(question) > 280:
         raise JanusError(
             "question is longer than 280 characters — a gate a tired human "
@@ -1185,6 +1223,7 @@ def close_gate(
             f"{r['ruled_by']}). A gate is open or closed and never both — a "
             "reversal is a NEW gate that cites this one."
         )
+    refuse_control_text("reason", reason, multiline=True)
     feedback = _feedback_values(reason_codes, counterfactual)
     if feedback is not None and state not in RULED_STATES:
         raise JanusError("decision feedback belongs only to approved or refused rulings")
@@ -1495,6 +1534,7 @@ def revise_check(conn: sqlite3.Connection, gate_id: str, kind: str, command: str
         raise JanusError(f"no such gate: {gate_id}")
     if not command.strip():
         raise JanusError("a revision needs a command")
+    refuse_control_text("reason", reason, multiline=True)
     if not reason.strip():
         raise JanusError(
             "a revision needs a reason, and it should say what the old check "
