@@ -8,6 +8,7 @@ told what is wrong and what to do instead.
 from __future__ import annotations
 
 import argparse
+import errno
 import io
 import json
 import os
@@ -382,7 +383,14 @@ def _check_export_target(directory: int, name: str, ledger: Path) -> None:
             raise JanusError("cannot export: output is a hard link or alias to ledger storage")
 
 
-def _publish_export(directory: int, name: str, artifact: bytes, ledger: Path) -> None:
+# Errors from link() that mean the filesystem cannot create a hard link, as
+# opposed to the destination already existing.
+_NO_HARD_LINKS = {errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK, errno.ENOSYS}
+
+
+def _publish_export(
+    directory: int, name: str, artifact: bytes, ledger: Path, *, replace: bool
+) -> None:
     # An ASCII hyphen survives case folding and normalization. Opposite
     # hyphen presence keeps the stage distinct even on folding filesystems.
     prefix = ".janusexport" if "-" in name else ".janus-export-"
@@ -396,9 +404,33 @@ def _publish_export(directory: int, name: str, artifact: bytes, ledger: Path) ->
             stream.flush()
             os.fsync(stream.fileno())
         _check_export_target(directory, name, ledger)
-        os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
-    except BaseException:
+        if replace:
+            os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
+            return
+        # Publishing must not overwrite a file the operator did not mean to
+        # replace (independent review L1). link() is the atomic no-replace
+        # publish: it fails if the destination exists, even if one appears
+        # after the check above.
+        try:
+            os.link(temporary, name, src_dir_fd=directory, dst_dir_fd=directory,
+                    follow_symlinks=False)
+        except FileExistsError:
+            raise JanusError(
+                f"cannot export: {name} already exists; nothing was written. "
+                "Pass --force to replace it."
+            ) from None
+        except OSError as exc:
+            if exc.errno not in _NO_HARD_LINKS:
+                raise
+            raise JanusError(
+                "cannot export: this filesystem cannot publish without replacing "
+                "(no hard links); nothing was written. Pass --force to publish "
+                "by atomic replacement."
+            ) from None
         os.unlink(temporary, dir_fd=directory)
+    except BaseException:
+        with suppress(FileNotFoundError):
+            os.unlink(temporary, dir_fd=directory)
         raise
 
 
@@ -412,7 +444,8 @@ def _publication_receipt(artifact: bytes) -> bytes:
 
 
 def _export_to_file(
-    output: str, db_path: Path | None, gate: str | None, request: str | None, *, receipt_json: bool
+    output: str, db_path: Path | None, gate: str | None, request: str | None, *,
+    receipt_json: bool, replace: bool = False,
 ) -> bytes | None:
     parent, name = os.path.split(output)
     if name in ("", ".", ".."):
@@ -428,9 +461,16 @@ def _export_to_file(
         if not os.path.samestat(os.fstat(directory), resolved.stat()):
             raise JanusError("cannot export: output directory changed during validation")
         _check_export_target(directory, name, ledger)
+        if not replace:
+            with suppress(FileNotFoundError):
+                os.stat(name, dir_fd=directory, follow_symlinks=False)
+                raise JanusError(
+                    f"cannot export: {name} already exists; nothing was written. "
+                    "Pass --force to replace it."
+                )
         artifact = stable_export.export_gates(ledger, gate, request_id=request)
         receipt = _publication_receipt(artifact) if receipt_json else None
-        _publish_export(directory, name, artifact, ledger)
+        _publish_export(directory, name, artifact, ledger, replace=replace)
         return receipt
     finally:
         # The rename is the commit point. Closing a read-only directory cannot
@@ -451,10 +491,12 @@ def cmd_export(a, _conn=None) -> int:
     file_output = bool(outputs) and outputs[0] != "-"
     if a.receipt_json and (not file_output or (a.gate_id is None and request_id is None)):
         raise JanusError("--receipt-json requires one gate or request ID and --output FILE")
+    if a.force and not file_output:
+        raise JanusError("--force applies only to --output FILE")
     try:
         if file_output:
             receipt = _export_to_file(outputs[0], a.db, a.gate_id, request_id,
-                                      receipt_json=a.receipt_json)
+                                      receipt_json=a.receipt_json, replace=a.force)
             if receipt is not None:
                 try:
                     # Write once without Python buffering so a full or closed pipe
@@ -1571,7 +1613,10 @@ def build_parser() -> argparse.ArgumentParser:
     select.add_argument("--request-id", metavar="ID", dest="request_ids", action="append",
                         help="one gate by its saved raise request ID on this ledger")
     ex.add_argument("--output", metavar="FILE", dest="outputs", action="append",
-                    help="atomically publish to FILE on success (default or -: stdout)")
+                    help="atomically publish to FILE on success (default or -: stdout); "
+                         "refuses an existing FILE unless --force")
+    ex.add_argument("--force", action="store_true",
+                    help="with --output FILE, atomically replace an existing FILE")
     ex.add_argument("--receipt-json", action="store_true",
                     help="after publishing one decision to FILE, print its gate ID and "
                          "canonical document SHA-256 as JSON")

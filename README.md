@@ -170,8 +170,11 @@ trusted gate and digest expectations for `janus verify-export`.
 
 Use `--output FILE` to publish a handoff. It works with any export selector.
 Janus stages the complete export beside the destination with mode 0600 and
-replaces the destination in one rename. By default, a successful file export writes
-nothing to stdout. If the ledger is unavailable or publication fails, an
+publishes it in one step. An existing FILE is never replaced unless you pass
+`--force`, which replaces it in one rename; without it the export is refused
+and nothing is written, even if the file appears while Janus is exporting.
+On a filesystem without hard links, publishing a new file needs `--force` too.
+By default, a successful file export writes nothing to stdout. If the ledger is unavailable or publication fails, an
 earlier handoff stays intact. Report recovery as pending and retry the same
 request on its owning ledger. A file left from an earlier run can describe
 a different decision or an older version.
