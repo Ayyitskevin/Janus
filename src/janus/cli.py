@@ -13,6 +13,7 @@ import json
 import os
 import secrets
 import shutil
+import sqlite3
 import stat
 import statistics
 import subprocess
@@ -1244,6 +1245,43 @@ def cmd_revise_check(a, conn) -> int:
     return 0
 
 
+def _append_only_probe(conn, actor: str) -> list[tuple[str, str | None]]:
+    """Try UPDATE, DELETE and INSERT OR REPLACE on a fresh audit row.
+
+    Each result is ``(label, None)`` when a Janus trigger refused it, or
+    ``(label, why)`` when it did not. Only a Janus refusal counts as
+    enforcement: a lock or a full disk is a failure to prove, not a proof.
+    """
+    results: list[tuple[str, str | None]] = []
+    try:
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        probe_id = core.audit(conn, actor, "doctor", None, "append-only probe")
+        attempts = (
+            ("UPDATE", "UPDATE audit_events SET verb = 'tampered' WHERE id = ?"),
+            ("DELETE", "DELETE FROM audit_events WHERE id = ?"),
+            ("INSERT OR REPLACE",
+             "INSERT OR REPLACE INTO audit_events (id, at, actor, verb)"
+             " VALUES (?, 'tampered', 'tampered', 'tampered')"),
+        )
+        for label, sql in attempts:
+            try:
+                conn.execute(sql, (probe_id,))
+            except sqlite3.DatabaseError as exc:
+                refused_by_janus = "janus:" in str(exc)
+                results.append((label, None if refused_by_janus else
+                                f"{label} on audit_events failed for another reason: {exc}"))
+            else:
+                results.append((label, f"an {label} on audit_events was accepted"))
+    except sqlite3.Error as exc:
+        results.append(("probe", f"could not run the append-only probe: {exc}"))
+    finally:
+        if conn.in_transaction:
+            conn.rollback()
+    return results
+
+
 def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
     problems = 0
     origin = _code_origin(Path(core.__file__).resolve().parent)
@@ -1277,27 +1315,23 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
     # able to pass vacuously. An UPDATE matching zero rows never fires a BEFORE
     # UPDATE trigger, so on an empty ledger the naive check "no exception means
     # broken" silently proves nothing. Write a probe row first, then attempt to
-    # mutate that exact row.
-    core.audit(conn, core.seat_actor(getattr(a, "seat", None)), "doctor",
-               None, "append-only probe")
-    conn.commit()
-    probe_id = conn.execute("SELECT MAX(id) AS id FROM audit_events").fetchone()["id"]
-    try:
-        conn.execute("UPDATE audit_events SET verb = 'tampered' WHERE id = ?", (probe_id,))
-        conn.commit()
-        print("append-only FAILED — an UPDATE on audit_events was accepted")
-        problems += 1
-    except Exception:
-        conn.rollback()
-        print("append-only enforced (UPDATE on a real row refused by trigger)")
-    try:
-        conn.execute("DELETE FROM audit_events WHERE id = ?", (probe_id,))
-        conn.commit()
-        print("append-only FAILED — a DELETE on audit_events was accepted")
-        problems += 1
-    except Exception:
-        conn.rollback()
-        print("append-only enforced (DELETE on a real row refused by trigger)")
+    # mutate that exact row — inside a transaction that is always rolled back,
+    # so the proof leaves nothing behind in the ledger it is checking.
+    for label, outcome in _append_only_probe(conn, core.seat_actor(getattr(a, "seat", None))):
+        if outcome is None:
+            print(f"append-only enforced ({label} on a real row refused by trigger)")
+        else:
+            print(f"append-only FAILED — {outcome}")
+            problems += 1
+    # The probe touches one table; the triggers guard all of them. A dropped
+    # or rewritten trigger is invisible to the probe, so compare the trigger set
+    # with the packaged migrations that created it.
+    trigger_findings = core.trigger_findings(conn)
+    for finding in trigger_findings:
+        print(f"triggers    FAILED — {finding}")
+    problems += len(trigger_findings)
+    if not trigger_findings:
+        print("triggers    match the packaged migrations")
     open_gates = core.list_gates(conn, state="open")
     print(f"open gates  {len(open_gates)}")
     drifted = 0
