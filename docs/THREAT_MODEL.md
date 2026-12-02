@@ -123,6 +123,20 @@ merely to freeze the revision table. A check that hangs is killed and recorded
 as exit `124` rather than escaping as an exception, because an unrecorded check
 is indistinguishable from one never run.
 
+**Display injection.** Every question, consumer, option and reason is text an
+agent wrote and a human reads before ruling. Until 2026-12 only check commands
+were escaped: a question carrying `ESC[2K` displayed as a different question, a
+consumer carrying a newline printed a fake `RULED approved` line under an open
+gate, and an OSC 52 clipboard write reached `list`, `board` and `show`. Janus now
+refuses C0 and C1 controls, DEL, bidi controls and Unicode line separators in
+prose at write time (line feeds and tabs are allowed only in multi-line prose:
+decay, option detail, reasons). Readers print ledger records from a copy in
+which those characters and every line break are visible escapes, so rows
+written earlier or by a foreign writer stay inert, and every command but
+`export` and `verify-export`, whose bytes are evidence, escapes any control but
+line feed and tab on stdout and stderr. Other non-ASCII text is shown as
+written.
+
 *Where this becomes remote code execution.* Everything above holds only while a
 gate can be written solely by a process already running as this user — writing a
 gate is already equivalent to running a command as them, so a check adds no
