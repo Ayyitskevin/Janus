@@ -496,17 +496,34 @@ def _human_export_receipt(receipt: dict) -> str:
     return "\n".join(lines)
 
 
-def _read_export_stdin() -> bytes:
-    if sys.stdin is None:
-        raise JanusError("standard input is unavailable")
+# An export is one operator's ledger; a receipt is two pins. Reading either
+# without a bound let `verify-export /dev/zero` exhaust memory (review L7).
+MAX_EXPORT_BYTES = 64 * 1024 * 1024
+MAX_RECEIPT_BYTES = 64 * 1024
+
+
+def _read_bounded(read, limit: int, what: str) -> bytes:
     data = io.BytesIO()
     while True:
-        chunk = sys.stdin.buffer.read(64 * 1024)
+        chunk = read(64 * 1024)
         if chunk is None:
-            raise JanusError("standard input would block before the export ended")
+            raise JanusError(f"{what} would block before it ended")
         if not chunk:
             return data.getvalue()
         data.write(chunk)
+        if data.tell() > limit:
+            raise JanusError(f"{what} is larger than {limit} bytes; refusing to read it")
+
+
+def _read_export_stdin() -> bytes:
+    if sys.stdin is None:
+        raise JanusError("standard input is unavailable")
+    return _read_bounded(sys.stdin.buffer.read, MAX_EXPORT_BYTES, "standard input")
+
+
+def _read_export_file(filename: str) -> bytes:
+    with open(filename, "rb") as stream:
+        return _read_bounded(stream.read, MAX_EXPORT_BYTES, "the export file")
 
 
 def _read_trusted_receipt(filename: str) -> tuple[str, str]:
@@ -517,7 +534,8 @@ def _read_trusted_receipt(filename: str) -> tuple[str, str]:
     with open(filename, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NONBLOCK)) as stream:
         if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
             raise JanusError("--trusted-receipt requires a regular file")
-        return stable_export.publication_receipt_pins(stream.read())
+        return stable_export.publication_receipt_pins(
+            _read_bounded(stream.read, MAX_RECEIPT_BYTES, "the trusted receipt"))
 
 
 def cmd_verify_export(a) -> int:
@@ -533,7 +551,7 @@ def cmd_verify_export(a) -> int:
             if gate is not None or digest is not None:
                 raise JanusError("--trusted-receipt already supplies the gate and document digest")
             gate, digest = _read_trusted_receipt(a.trusted_receipt[0])
-        raw = _read_export_stdin() if a.file == "-" else Path(a.file).read_bytes()
+        raw = _read_export_stdin() if a.file == "-" else _read_export_file(a.file)
         receipt = stable_export.verify_export_receipt(
             raw, expect_gate=gate, expect_document_sha256=digest,
             expect_bound_file_sha256=file_digests[0] if file_digests else None,
@@ -1484,7 +1502,10 @@ def build_parser() -> argparse.ArgumentParser:
     r.add_argument("--decay-check", help="re-runnable command; exit 0 = decay occurred")
     r.add_argument("--delivery-check",
                    help="post-approval check: did the consumer's promised effect land")
-    r.add_argument("--horizon", help="ISO date it expires; omit rather than invent one")
+    r.add_argument("--horizon",
+                   help="ISO date (YYYY-MM-DD) the answer is needed by; the board marks "
+                        "the gate overdue after it, and nothing closes it. Omit rather "
+                        "than invent one")
     r.add_argument("--bind-kind", choices=("file", "git", "text"))
     r.add_argument("--bind", help="file path | <repo>@<rev> | inline text")
     r.add_argument("--option", action="append",
@@ -1719,6 +1740,15 @@ def _run(args) -> int:
         return args.fn(args, conn)
     except JanusError as e:
         print(f"janus: {e}", file=sys.stderr)
+        return 2
+    except sqlite3.Error as e:
+        # A busy or damaged ledger is an answer, not a crash (review L4).
+        detail = ascii(str(e))[1:-1]
+        hint = ("; another process holds its write lock — retry when it finishes"
+                if isinstance(e, sqlite3.OperationalError)
+                and ("locked" in detail or "busy" in detail) else "")
+        print(f"janus: the ledger could not complete this command: {detail}{hint}. "
+              "Run `janus show` on the gate before retrying a write.", file=sys.stderr)
         return 2
     except BrokenPipeError:
         return 0

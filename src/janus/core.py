@@ -1067,6 +1067,32 @@ def _feedback_values(
 
 
 # --------------------------------------------------------------- gates ----
+_HORIZON_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _horizon(value: str | None) -> str | None:
+    """An ISO date (or an ISO datetime that starts with one), or a JanusError.
+
+    The board compares a horizon's first ten characters with today's date, so
+    anything else was stored and then never marked overdue: `tomorrow` sorted
+    after every date (independent review L5).
+    """
+    if value is None:
+        return None
+    horizon = value.strip()
+    try:
+        if not _HORIZON_DATE.fullmatch(horizon[:10]):
+            raise ValueError(horizon)
+        datetime.fromisoformat(horizon)
+    except ValueError:
+        raise JanusError(
+            f"horizon {value!r} is not an ISO date such as 2026-12-31 (an ISO "
+            "datetime starting with one is also accepted). Omit it rather than "
+            "guess."
+        ) from None
+    return horizon
+
+
 def new_id() -> str:
     return "g" + uuid.uuid4().hex[:11]
 
@@ -1134,6 +1160,17 @@ def raise_gate(
             "them is evidence the enum is wrong: raise that as a finding."
         )
     question = " ".join(question.split())
+    # Refused here, with the field named, rather than by a CHECK or FOREIGN
+    # KEY constraint that reached the caller as a traceback (review L4).
+    for name, value in (("question", question), ("decay", decay), ("consumer", consumer)):
+        if not value or not value.strip():
+            raise JanusError(
+                f"{name} is empty. A gate needs a question, the decay that worsens "
+                "while it waits, and the consumer who acts on the answer."
+            )
+    for opt in options or ():
+        if not str(opt.get("id") or "").strip() or not str(opt.get("label") or "").strip():
+            raise JanusError("every option needs a non-empty id and label")
     refuse_control_text("question", question)
     refuse_control_text("decay", decay, multiline=True)
     refuse_control_text("consumer", consumer)
@@ -1143,6 +1180,11 @@ def raise_gate(
         refuse_control_text("option id", opt["id"])
         refuse_control_text("option label", opt["label"])
         refuse_control_text("option detail", opt.get("detail"), multiline=True)
+    horizon = _horizon(horizon)
+    if cites is not None and conn.execute(
+        "SELECT 1 FROM gates WHERE id = ?", (cites,)
+    ).fetchone() is None:
+        raise JanusError(f"cites names no gate in this ledger: {cites!r}")
     if len(question) > 280:
         raise JanusError(
             "question is longer than 280 characters — a gate a tired human "
