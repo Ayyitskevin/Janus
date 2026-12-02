@@ -15,6 +15,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import re
 import stat
 import shutil
 import sqlite3
@@ -786,11 +787,43 @@ def test_janus_exposes_no_authorization_verb():
 
 
 # ------------------------------------- append-only is real, not documented --
-@pytest.mark.parametrize(
-    "table", ["gates", "rulings", "audit_events", "observations", "check_revisions"])
+# Each refusal must be the append-only trigger's own message. Any DatabaseError
+# is not enough: deleting a cited gate also trips a foreign key, so a test that
+# accepts any error still passes after the trigger is gone.
+APPEND_ONLY_REFUSALS = {
+    "gates": (
+        "janus: gates are append-only; raise a new gate that cites this one",
+        "janus: gates are append-only; consumers cite them",
+    ),
+    "gate_options": (
+        "janus: gate options are fixed once raised",
+        "janus: gate options are fixed once raised",
+    ),
+    "rulings": (
+        "janus: a ruling is terminal and append-only",
+        "janus: a ruling is terminal and append-only",
+    ),
+    "audit_events": (
+        "janus: the audit trail is append-only",
+        "janus: the audit trail is append-only",
+    ),
+    "observations": (
+        "janus: an observation records a moment; take a new one",
+        "janus: an observation records a moment; take a new one",
+    ),
+    "check_revisions": (
+        "janus: a check revision is append-only; add another revision",
+        "janus: a check revision is append-only; the history is the point",
+    ),
+}
+
+
+@pytest.mark.parametrize("table", list(APPEND_ONLY_REFUSALS))
 def test_update_and_delete_are_refused_on_real_rows(conn, table):
-    g = _gate(conn)
-    core.close_gate(conn, g, state="approved", reason="ok", actor="kevin")
+    update_refusal, delete_refusal = APPEND_ONLY_REFUSALS[table]
+    g = _gate(conn, options=[{"id": "a", "label": "A", "recommended": True},
+                             {"id": "b", "label": "B"}])
+    core.close_gate(conn, g, state="approved", reason="ok", actor="kevin", option_id="a")
     core.audit(conn, "tester", "probe", g, "x")
     conn.execute(
         "INSERT INTO observations (gate_id, at, kind, command, exit_code)"
@@ -799,12 +832,13 @@ def test_update_and_delete_are_refused_on_real_rows(conn, table):
     conn.commit()
     rows = conn.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"]
     assert rows > 0, f"{table} is empty — this test would pass vacuously"
-    with pytest.raises(sqlite3.DatabaseError):
+    with pytest.raises(sqlite3.DatabaseError, match=f"^{re.escape(update_refusal)}$"):
         conn.execute(f"UPDATE {table} SET rowid = rowid")
     conn.rollback()
-    with pytest.raises(sqlite3.DatabaseError):
+    with pytest.raises(sqlite3.DatabaseError, match=f"^{re.escape(delete_refusal)}$"):
         conn.execute(f"DELETE FROM {table}")
     conn.rollback()
+    assert conn.execute(f"SELECT COUNT(*) c FROM {table}").fetchone()["c"] == rows
 
 
 # ------------------------ decision-learning evidence is pre-ruling --------
@@ -997,6 +1031,52 @@ def test_database_refuses_feedback_that_impersonates_the_ruler(conn):
             ),
         )
     conn.rollback()
+
+
+def test_database_refuses_a_second_feedback_record_for_one_ruling(conn):
+    """A relabel must be refused even when it is otherwise a valid feedback row:
+    same ruler, same outcome, citing the same pre-ruling context."""
+    from janus.canonical import canonical_json
+
+    g = _gate(conn)
+    context = core.record_decision_context(
+        conn,
+        g,
+        project="janus",
+        action_class="merge",
+        environment="test",
+        facts={},
+        evidence_refs=[],
+        actor="tester",
+    )
+    closed = core.close_gate(
+        conn, g, state="approved", reason="yes", actor="kevin", reason_codes=["tests.pass"]
+    )
+    assert closed["decision_feedback"]["context_event_id"] == context["event_id"]
+    ruled_by = conn.execute("SELECT ruled_by FROM rulings WHERE gate_id = ?", (g,)).fetchone()[0]
+    payload = {
+        "schema": core.DECISION_FEEDBACK_SCHEMA,
+        "context_event_id": context["event_id"],
+        "context_sha256": context["context_sha256"],
+        "outcome": "approved",
+        "reason_codes": ["relabel.attempt"],
+        "counterfactual": None,
+    }
+
+    with pytest.raises(
+        sqlite3.IntegrityError,
+        match="^janus: a human ruling has one decision feedback record$",
+    ):
+        conn.execute(
+            "INSERT INTO audit_events (at, actor, verb, gate_id, detail) "
+            "VALUES (?,?,?,?,?)",
+            (core.now(), ruled_by, "decision_feedback", g, canonical_json(payload).decode()),
+        )
+    conn.rollback()
+    assert conn.execute(
+        "SELECT COUNT(*) FROM audit_events WHERE gate_id = ? AND verb = 'decision_feedback'",
+        (g,),
+    ).fetchone()[0] == 1
 
 
 # ------------------------------------------- corpus-driven requirements -----
