@@ -4,12 +4,16 @@ Usability review 2026-12-03 (U9-U11):
 - U9: `board` and `check` had no JSON; every failure, a busy ledger included,
   exited 2; `raise --json --quiet` silently printed only the id; option
   `recommended` was 1/0; a git check that died (exit 128) read as "not yet".
+- U10: a duplicate `--option` id was refused as "gate options are append-only.
+  Run `janus show` on the gate" with no gate in existence; the option format
+  was undocumented; a horizon already past was accepted silently.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -22,6 +26,7 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 from janus import cli, core  # noqa: E402
+from janus.core import JanusError  # noqa: E402
 
 GATE = dict(question="Renew the certificate?", kind="authority",
             decay="the certificate expires", consumer="ops: renews on approve",
@@ -342,3 +347,56 @@ def test_a_git_fatal_delivery_exit_is_broken_not_not_landed(tmp_path):
     core.observe(conn, gid, "delivery", "tester")
     status, _ = cli._delivery_evidence(conn, core.get_gate(conn, gid))
     assert status == "broken"
+
+
+# ------------------------------------------------------------------- U10 ----
+def test_a_duplicate_option_id_is_refused_before_anything_is_written(tmp_path):
+    db = tmp_path / "ledger.db"
+    result = _janus(db, *RAISE, "--option", "a*:Renew", "--option", "a:Wait")
+
+    assert result.returncode == 2
+    assert "option id 'a' is given twice" in result.stderr
+    assert "append-only" not in result.stderr and "janus show" not in result.stderr
+    assert _gate_count(db) == 0
+
+    conn = core.connect(db)
+    with pytest.raises(JanusError, match="option id 'a' is given twice"):
+        core.raise_gate(conn, **GATE, options=[
+            {"id": "a", "label": "Renew", "recommended": True},
+            {"id": "a", "label": "Wait", "recommended": False}])
+
+
+def test_the_option_format_is_documented_and_the_label_ends_at_the_second_colon(tmp_path):
+    db = tmp_path / "ledger.db"
+    raised = _janus(db, *RAISE, "--option", "a*:Label: with colon",
+                    "--option", "b:Wide margin:keeps the 3:2 crop", "--json")
+    assert raised.returncode == 0, raised.stderr
+    options = json.loads(raised.stdout)["options"]
+    assert [(o["option_id"], o["label"], o["detail"]) for o in options] == [
+        ("a", "Label", "with colon"),
+        ("b", "Wide margin", "keeps the 3:2 crop"),
+    ]
+
+    usage = " ".join(_janus(db, "raise", "--help").stdout.split())
+    assert "id[*]:label[:detail]" in usage
+    assert "The label ends at the second colon" in usage
+    assert "Each id once" in usage
+
+
+@pytest.mark.parametrize("flag", ["--quiet", "--json"])
+def test_a_past_horizon_is_recorded_with_a_warning(tmp_path, flag):
+    db = tmp_path / "ledger.db"
+    result = _janus(db, *RAISE, "--horizon", "2000-01-01", flag)
+
+    assert result.returncode == 0, result.stderr
+    assert "warning: horizon 2000-01-01 is already past" in result.stderr
+    if flag == "--quiet":
+        assert re.fullmatch(r"g[0-9a-f]{11}\n", result.stdout)
+    else:
+        assert json.loads(result.stdout)["horizon"] == "2000-01-01"
+
+
+def test_a_future_horizon_draws_no_warning(tmp_path):
+    result = _janus(tmp_path / "ledger.db", *RAISE, "--horizon", "2999-12-31", "--quiet")
+    assert result.returncode == 0
+    assert "horizon" not in result.stderr

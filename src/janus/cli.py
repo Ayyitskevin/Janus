@@ -154,6 +154,15 @@ def cmd_raise(a, conn) -> int:
     # A retry can arrive from a different seat after the gate has closed.
     # Use the ledger for attribution, current state, and effective checks.
     recorded = core.get_gate(conn, gid) if a.request_id is not None else None
+    horizon = recorded["horizon"] if recorded else (a.horizon or "").strip()
+    if horizon and _overdue({"horizon": horizon}) and (
+            recorded is None or recorded["state"] == "open"):
+        # Accepted as before: a deadline that already passed can be the truth.
+        # It is also the shape of a mistyped year, and it cannot be edited.
+        print(f"warning: horizon {_shown(horizon)} is already past (today is "
+              f"{core.now()[:10]} UTC), so the board marks this gate overdue from the "
+              "start. It was recorded as given; if the date is wrong, supersede the gate "
+              "and raise it again with the right one.", file=sys.stderr)
     if a.quiet:
         print(gid)
     elif a.json:
@@ -1739,12 +1748,16 @@ def build_parser() -> argparse.ArgumentParser:
                    help="post-approval check: did the consumer's promised effect land")
     r.add_argument("--horizon",
                    help="ISO date (YYYY-MM-DD) the answer is needed by; the board marks "
-                        "the gate overdue after it, and nothing closes it. Omit rather "
-                        "than invent one")
+                        "the gate overdue after it, and nothing closes it. A date already "
+                        "past is recorded with a warning. Omit rather than invent one")
     r.add_argument("--bind-kind", choices=("file", "git", "text"))
     r.add_argument("--bind", help="file path | <repo>@<rev> | inline text")
     r.add_argument("--option", action="append",
-                   help="id:label[:detail]; suffix id with * to recommend. Repeatable")
+                   help="a named alternative, as id[*]:label[:detail]. A '*' after the "
+                        "id marks the recommended option; one must be marked. The label "
+                        "ends at the second colon and the detail is the rest, so text "
+                        "with a colon belongs in the detail: 'wide*:Wide margin:keeps the "
+                        "3:2 crop'. Each id once. Repeatable")
     r.add_argument("--cites", help="prior gate id this re-raises")
     r.add_argument("--request-id", metavar="ID",
                    help="reuse the original gate when retrying this decision on this ledger")

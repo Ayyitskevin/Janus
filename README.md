@@ -292,8 +292,12 @@ before its first observation. Append `--json` for the ordinary list records.
 
 Four fields are mandatory and the schema refuses a gate without them. Bind the
 bytes with `--bind-kind file|git|text --bind <locator>`; offer alternatives with
-repeatable `--option id:label[:detail]`, marking your recommendation with a
-trailing `*` on the id. Full guidance lives in the fleet `janus` skill.
+repeatable `--option id[*]:label[:detail]`, marking your recommendation with a
+trailing `*` on the id. The label ends at the second colon and the detail is
+the rest, so text containing a colon belongs in the detail:
+`--option "wide*:Wide margin:keeps the 3:2 crop"`. Each id may appear once. A
+`--horizon` already in the past is recorded, with a warning on stderr.
+Full guidance lives in the fleet `janus` skill.
 
 ### Exit codes
 

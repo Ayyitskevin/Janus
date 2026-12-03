@@ -1228,6 +1228,15 @@ def raise_gate(
         refuse_control_text("option id", opt["id"])
         refuse_control_text("option label", opt["label"])
         refuse_control_text("option detail", opt.get("detail"), multiline=True)
+    # Refused here, before any write. The UNIQUE constraint caught it later, as
+    # "gate options are append-only. Run `janus show` on the gate", about a
+    # gate that did not exist.
+    offered: set[str] = set()
+    for opt in options or ():
+        if opt["id"] in offered:
+            raise JanusError(f"option id {opt['id']!r} is given twice; give each option "
+                             "its own id. Nothing was raised.")
+        offered.add(opt["id"])
     horizon = _horizon(horizon)
     if cites is not None and conn.execute(
         "SELECT 1 FROM gates WHERE id = ?", (cites,)
