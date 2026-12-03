@@ -185,11 +185,17 @@ that wrote the row, not who decided. An empty seat opened that gap by accident:
 `JANUS_SEAT` and recorded the agent's ruling as the OS user's own, so an empty
 or blank seat from either source is now refused (usability review U1).
 Export v1 marks every approved or refused ruling `human_ruling` and carries the
-seat only in `actor`, and v1 cannot change. `janus export --format v2` types a ruling relayed by a seat
-`relayed_ruling`, and `verify-export` refuses a v2 export that types it
-otherwise, even with recomputed digests. v1 stays the default until consumers
-accept v2, so a consumer that reads v1 must still treat a seat in `actor` as
-relayed ([export v2](spec/export-v2.md)).
+seat only in `actor`, and v1 cannot change. `janus export --format v2` types a
+ruling relayed by a seat `relayed_ruling`, and `verify-export` refuses a v2
+export that types it otherwise, even with recomputed digests. v1 stays the
+default until consumers accept v2, so a consumer that reads v1 must still treat
+a seat in `actor` as relayed ([export v2](spec/export-v2.md)). Until 2026-12
+the v1 verification receipt, which the handoff flow tells a consumer to rely
+on, carried no actor at all (usability review U3). `verify-export` now reports
+the terminal event's `actor` and a `relayed` flag, true when that actor carries
+a seat, for v1 and v2 alike; the export document itself is unchanged, and an
+existing trusted receipt still verifies because it pins only the gate and the
+document digest.
 
 **Silent wrong supersession.** `superseded` was designed as the only terminal
 state settable by someone who is neither raiser nor ruler, so it is the easiest

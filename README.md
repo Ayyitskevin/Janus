@@ -78,7 +78,8 @@ specification](docs/spec/export-v1.md). Verifying an export proves content
 identity only; it does not turn a ruling into permission to act.
 
 v1 types every approved or refused ruling `human_ruling`, including a ruling
-relayed by a seat, which it shows only in `actor`. `janus export --format v2`
+relayed by a seat, which it shows only in `actor`. `verify-export` reports that
+actor and a `relayed` flag for either version. `janus export --format v2`
 types that ruling `relayed_ruling` instead. v2 is otherwise v1 under new schema
 IDs, plus one semantics entry. `verify-export` accepts both and refuses a v2
 export whose type disagrees with its actor. v1 stays the default until
@@ -109,11 +110,15 @@ Use the export's `integrity.document_sha256` from the trusted source. Reformatti
 the JSON changes the file bytes but preserves that digest. With no expectations,
 success means the file passed its internal format and integrity checks. With
 both flags, the receipt identifies the exact decision and version the conductor
-sent. It includes the recorded state, consumer, selected option and
-binding-evidence status. A complete-ledger export gives a count and digest and
-cannot satisfy `--expect-gate`. A failed verification exits 2 with a diagnostic
-on stderr and no receipt. The reviewer still checks current proposal bytes,
-delivery evidence and their own authority before acting.
+sent. It includes the recorded state, consumer, binding-evidence status, the
+option an approval selected (a refusal selects none), the `actor` who wrote the
+terminal event, and `relayed`: true when that actor carries a seat
+(`<os_user>+<seat>`). Treat a relayed ruling as relayed, never as a human
+label, in v1 as in v2; for an open gate both are null. A complete-ledger
+export gives a count and digest and cannot satisfy `--expect-gate`. A failed
+verification exits 2 with a diagnostic on stderr and no receipt. The reviewer
+still checks current proposal bytes, delivery evidence and their own authority
+before acting.
 
 For a file-bound human ruling, the consumer can also check a local copy of the
 proposal, even after a rename. Hash the proposed file directly and use the gate

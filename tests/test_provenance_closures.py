@@ -5,6 +5,8 @@ Usability review, 2026-12-03 (lane A):
   ruling was recorded, exported and counted as the OS user's own.
 - U2: a refusal could name an option; `show` printed it as `chose:` and the
   verifier's receipt reported it as the selected option.
+- U3: the default (v1) verification receipt never said who ruled, or that a
+  seat relayed it; `stats` called a relayed ruling "a human actually ruled".
 - U6: withdrawn, expired and superseded gates were printed under RULED with
   bytes and authority lines, refusals called them "ruled", and the closing
   notes assumed the raiser withdrew and that time ran out.
@@ -212,6 +214,73 @@ def test_upgrading_a_ledger_keeps_a_legacy_refusal_readable(tmp_path, monkeypatc
     assert _receipt(db, gid)["decision"]["selected_option"] is None
     rc, out, _ = _janus(capsys, db, "show", gid)
     assert rc == 0 and "chose:" not in out
+
+
+# ------------------------------------------------------------------ U3 -----
+def test_the_v1_receipt_names_the_actor_and_whether_a_seat_relayed_it(ledger, capsys):
+    artifact = ledger.parent / "build.txt"
+    artifact.write_text("build 42\n")
+    binding = core.resolve_binding("file", str(artifact))
+    with closing(core.connect(ledger)) as conn:
+        relayed = _gate(conn, question="Deploy build 42?", binding=binding)
+        human = _gate(conn, question="Deploy build 43?")
+        closure = _gate(conn, question="Deploy build 44?")
+        still_open = _gate(conn, question="Deploy build 45?")
+    assert _janus(capsys, ledger, "--seat", "claude-code", "decide", relayed,
+                  "--approve", "--reason", "user said ok in chat")[0] == 0
+    assert _janus(capsys, ledger, "decide", human, "--approve", "--reason", "ok")[0] == 0
+    assert _janus(capsys, ledger, "--seat", "codex", "supersede", closure,
+                  "--reason", "build 45 replaced it")[0] == 0
+
+    def decision(gid):
+        d = _receipt(ledger, gid)["decision"]
+        return d["actor"], d["relayed"]
+
+    assert decision(relayed) == (f"{ME}+claude-code", True)
+    assert decision(human) == (ME, False)
+    assert decision(closure) == (f"{ME}+codex", True)
+    assert decision(still_open) == (None, None)
+
+    path = ledger.parent / "decision.json"
+    path.write_bytes(stable_export.export_gates(ledger, relayed))
+    rc, out, err = _janus(capsys, ledger, "verify-export", str(path))
+    assert rc == 0 and not err
+    assert f"Actor: '{ME}+claude-code'\n" in out
+    assert "Relayed: yes, by seat 'claude-code' (Janus cannot tell whether a human" in out
+    rc, out, _ = _janus(capsys, ledger, "verify-export", str(path), "--json")
+    assert json.loads(out)["decision"]["relayed"] is True
+
+
+def test_the_receipt_actor_is_quoted_inert(ledger, capsys):
+    with closing(core.connect(ledger)) as conn:
+        gid = _gate(conn)
+        conn.execute(
+            "INSERT INTO rulings (gate_id, state, ruled_at, ruled_by, reason)"
+            " VALUES (?, 'approved', ?, ?, 'foreign writer')",
+            (gid, core.now(), "kevin+codex\x1b[2J"))
+        conn.commit()
+    path = ledger.parent / "decision.json"
+    path.write_bytes(stable_export.export_gates(ledger, gid))
+    rc, out, _ = _janus(capsys, ledger, "verify-export", str(path))
+    assert rc == 0 and "\x1b" not in out
+    assert "Actor: 'kevin+codex\\x1b[2J'" in out and "Relayed: yes" in out
+
+
+def test_stats_says_a_human_ruled_only_about_human_labels(ledger, capsys):
+    with closing(core.connect(ledger)) as conn:
+        relayed = _gate(conn, question="Ship build 7?")
+        core.close_gate(conn, relayed, state="approved", reason="relayed", actor=f"{ME}+codex")
+
+    rc, out, _ = _janus(capsys, ledger, "stats")
+    assert rc == 0
+    assert "a human actually ruled" not in out
+    assert "relayed by a seat; not counted as a human ruling" in out
+
+    with closing(core.connect(ledger)) as conn:
+        human = _gate(conn, question="Ship build 8?")
+        core.close_gate(conn, human, state="approved", reason="mine", actor=ME)
+    rc, out, _ = _janus(capsys, ledger, "stats")
+    assert "← a human actually ruled 1 · relayed by a seat 1" in out
 
 
 # ------------------------------------------------------------------ U6 -----

@@ -568,6 +568,20 @@ def _human_export_receipt(receipt: dict) -> str:
                          "tell whether a human made this ruling; not a human label)")
         elif event_type is not None:
             lines.append(f"Terminal event: {event_type}")
+        # Both versions: v1 carries a relaying seat only in the actor, and a
+        # consumer must not have to parse it out to know (usability review U3).
+        actor = decision.get("actor")
+        if actor is not None:
+            lines.append(f"Actor: {ascii(actor)}")
+            if decision["state"] not in core.RULED_STATES:
+                note = "a closure: nobody ruled"
+            elif decision["relayed"]:
+                note = "Janus cannot tell whether a human made this ruling; not a human label"
+            else:
+                note = "no seat in the actor; the OS account's own ruling"
+            relayed = (f"yes, by seat {ascii(core.relaying_seat(actor))}"
+                       if decision["relayed"] else "no")
+            lines.append(f"Relayed: {relayed} ({note})")
         lines.append(f"Consumer: {ascii(decision['consumer'])}")
         option = decision["selected_option"]
         if option is not None:
@@ -1426,9 +1440,24 @@ def cmd_stats(a, conn) -> int:
               "this measure is defined over")
 
     print(f"\nCLOSED      {_pct(d['closed'], d['raised'])}   ·   open {d['open']}")
+    # Only a ruling that passes core.is_human_label earns "a human actually
+    # ruled". A ruling relayed by a seat was annotated the same way, so a
+    # ledger whose only ruling was relayed read "100% ← a human actually
+    # ruled" (usability review U3). Both figures cover every gate.
+    human = {"approved": d["decision_learning"]["approvals"],
+             "refused": d["decision_learning"]["refusals"]}
     for state in core.TERMINAL_STATES:
         n = d["closed_by_state"].get(state, 0)
-        tail = "  ← a human actually ruled" if state in core.RULED_STATES and n else ""
+        tail = ""
+        if state in core.RULED_STATES and n:
+            relayed = n - human[state]
+            if not relayed:
+                tail = "  ← a human actually ruled"
+            elif not human[state]:
+                tail = "  ← relayed by a seat; not counted as a human ruling"
+            else:
+                tail = (f"  ← a human actually ruled {human[state]} · relayed by a "
+                        f"seat {relayed}")
         print(f"  {state:<24}{_pct(n, d['closed'])}{tail}")
 
     t = d["time_to_ruling_seconds"]

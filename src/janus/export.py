@@ -932,15 +932,23 @@ def verify_export_receipt(
                 item for item in record["options"] if item["option_id"] == event["option_id"]
             )
             selected_option = {"id": option["option_id"], "label": option["label"]}
+        actor = event["actor"] if event is not None else None
         decision = {
             "question": record["question"],
             "state": record["state"],
             "consumer": record["consumer"],
             "selected_option": selected_option,
             "binding_evidence": event["binding_evidence"]["status"] if event is not None else None,
+            # Who wrote the terminal event, and whether a seat relayed it, in
+            # v1 as in v2: a v1 export types a relayed ruling `human_ruling`
+            # and carries its seat only in `actor` (usability review U3).
+            # Additive; the export document itself is unchanged.
+            "actor": actor,
+            "relayed": core.relaying_seat(actor) is not None if event is not None else None,
         }
         if _FORMAT_BY_ENVELOPE[envelope["schema"]].types_relayed_rulings:
-            # v2 only, so a v1 receipt keeps its exact shape.
+            # v2 only: a v1 terminal event types every ruling `human_ruling`,
+            # so reporting its type would repeat the claim `relayed` corrects.
             decision["terminal_event_type"] = event["type"] if event is not None else None
     receipt = {
         "gate_id": gate_id,
