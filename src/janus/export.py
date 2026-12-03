@@ -920,7 +920,14 @@ def verify_export_receipt(
     if record is not None:
         event = record["terminal_event"]
         selected_option = None
-        if event is not None and event["option_id"] is not None:
+        # Only an approval selects an option (ADR 0001). A refusal written
+        # before migration 0009 may still name one: it verifies, and is never
+        # reported as a choice a consumer could build (usability review U2).
+        if (
+            event is not None
+            and record["state"] == "approved"
+            and event["option_id"] is not None
+        ):
             option = next(
                 item for item in record["options"] if item["option_id"] == event["option_id"]
             )

@@ -58,7 +58,10 @@ identity, and binding-evidence status) are normative in the reference
 `verify_export()` codec and described below. Options use contiguous zero-based
 positions, occur in position order, and have unique ids. A human ruling may
 only name an option offered by that gate; an approval must name one when
-options exist.
+options exist. Only an approval selects an option: since migration 0009 the
+ledger refuses an option on a refusal or a non-ruling closure. A refusal
+written earlier may still name one; it remains a valid record, and the
+verification receipt never reports it as selected.
 
 `terminal_event.binding_evidence` is one of:
 

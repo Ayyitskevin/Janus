@@ -191,11 +191,14 @@ otherwise, even with recomputed digests. v1 stays the default until consumers
 accept v2, so a consumer that reads v1 must still treat a seat in `actor` as
 relayed ([export v2](spec/export-v2.md)).
 
-**Silent wrong supersession.** `superseded` is the only terminal state settable
-by someone who is neither raiser nor ruler, so it is the easiest to get wrong or
-abuse. Mitigation is attribution and append-only history rather than
-restriction: a wrong close is visible, answerable, and cheap to re-raise. A
-digest would not help — it proves what overtook a gate, never that it did.
+**Silent wrong supersession.** `superseded` was designed as the only terminal
+state settable by someone who is neither raiser nor ruler, so it is the easiest
+to get wrong or abuse. The code is broader: any seat can also withdraw or
+expire a gate. Every such close records who made it, and `show` and the closing
+note name that closer instead of assuming the raiser. Mitigation is
+attribution and append-only history rather than restriction: a wrong close is
+visible, answerable, and cheap to re-raise. A digest would not help — it proves
+what overtook a gate, never that it did.
 
 **A revised check that lies.** Migration 0002 lets a check be corrected, because
 one written at raise time can measure something adjacent to the question and

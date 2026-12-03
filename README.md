@@ -144,6 +144,11 @@ into a lowercase name: under zsh, `GID`/`UID`/`EGID`/`EUID` are special paramete
 assigning `GID=$(janus raise ...)` calls setgid(2), which fails with "(eval):1: failed to
 change group ID: operation not permitted" — a shell behavior, never a Janus one.
 
+In that shape a closed gate's terminal event is the `ruling` object, and its
+actor is `ruled_by`, whatever the state. `ruling.is_ruling` is true only for
+`approved` and `refused`: a withdrawn, expired or superseded gate was closed,
+and nobody ruled on it.
+
 For a decision that another agent may resume, save a request ID in the work
 packet before the first raise. Use the same ID and decision on every attempt:
 
