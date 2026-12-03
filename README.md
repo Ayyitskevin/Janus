@@ -78,7 +78,8 @@ specification](docs/spec/export-v1.md). Verifying an export proves content
 identity only; it does not turn a ruling into permission to act.
 
 v1 types every approved or refused ruling `human_ruling`, including a ruling
-relayed by a seat, which it shows only in `actor`. `janus export --format v2`
+relayed by a seat, which it shows only in `actor`. `verify-export` reports that
+actor and a `relayed` flag for either version. `janus export --format v2`
 types that ruling `relayed_ruling` instead. v2 is otherwise v1 under new schema
 IDs, plus one semantics entry. `verify-export` accepts both and refuses a v2
 export whose type disagrees with its actor. v1 stays the default until
@@ -109,11 +110,15 @@ Use the export's `integrity.document_sha256` from the trusted source. Reformatti
 the JSON changes the file bytes but preserves that digest. With no expectations,
 success means the file passed its internal format and integrity checks. With
 both flags, the receipt identifies the exact decision and version the conductor
-sent. It includes the recorded state, consumer, selected option and
-binding-evidence status. A complete-ledger export gives a count and digest and
-cannot satisfy `--expect-gate`. A failed verification exits 2 with a diagnostic
-on stderr and no receipt. The reviewer still checks current proposal bytes,
-delivery evidence and their own authority before acting.
+sent. It includes the recorded state, consumer, binding-evidence status, the
+option an approval selected (a refusal selects none), the `actor` who wrote the
+terminal event, and `relayed`: true when that actor carries a seat
+(`<os_user>+<seat>`). Treat a relayed ruling as relayed, never as a human
+label, in v1 as in v2; for an open gate both are null. A complete-ledger
+export gives a count and digest and cannot satisfy `--expect-gate`. A failed
+verification exits 2 with a diagnostic on stderr and no receipt. The reviewer
+still checks current proposal bytes, delivery evidence and their own authority
+before acting.
 
 For a file-bound human ruling, the consumer can also check a local copy of the
 proposal, even after a rename. Hash the proposed file directly and use the gate
@@ -143,6 +148,11 @@ substitution, `raise --quiet` prints the bare id and nothing else on stdout. Cap
 into a lowercase name: under zsh, `GID`/`UID`/`EGID`/`EUID` are special parameters and
 assigning `GID=$(janus raise ...)` calls setgid(2), which fails with "(eval):1: failed to
 change group ID: operation not permitted" — a shell behavior, never a Janus one.
+
+In that shape a closed gate's terminal event is the `ruling` object, and its
+actor is `ruled_by`, whatever the state. `ruling.is_ruling` is true only for
+`approved` and `refused`: a withdrawn, expired or superseded gate was closed,
+and nobody ruled on it.
 
 For a decision that another agent may resume, save a request ID in the work
 packet before the first raise. Use the same ID and decision on every attempt:
@@ -462,7 +472,9 @@ insistent.
 - **It never impersonates a person.** Human rulings and machine predictions or
   verdicts use separate records, identities, and language. A ruling recorded
   under a seat (`--seat`, `JANUS_SEAT`) was relayed by that seat: Janus says so
-  and never counts it as a human label. Identity is the effective OS user, not
+  and never counts it as a human label. An empty seat from either source is
+  refused, never read as "no seat"; to write as the OS user alone, omit
+  `--seat` and unset `JANUS_SEAT`. Identity is the effective OS user, not
   `$USER`, and names the account that wrote a row, not who decided.
 - **It never delegates fleet RED classes under current doctrine.** Security,
   money/legal, live-data migration, infrastructure, and public or irreversible

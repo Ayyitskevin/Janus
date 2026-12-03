@@ -369,6 +369,8 @@ def test_cli_export_format_v2_round_trips_through_verify_export_with_trusted_rec
             "consumer": "reader: re-verify before acting",
             "selected_option": {"id": "hold", "label": "Hold"},
             "binding_evidence": "recorded",
+            "actor": "operator+codex",
+            "relayed": True,
             "terminal_event_type": "relayed_ruling",
         },
         "matched_bound_file_sha256": checksum,
@@ -378,7 +380,9 @@ def test_cli_export_format_v2_round_trips_through_verify_export_with_trusted_rec
     assert status == 0 and not err
     assert (
         "State: approved\nTerminal event: relayed_ruling (relayed by a seat: Janus cannot "
-        "tell whether a human made this ruling; not a human label)\nConsumer: "
+        "tell whether a human made this ruling; not a human label)\n"
+        "Actor: 'operator+codex'\nRelayed: yes, by seat 'codex' (Janus cannot tell "
+        "whether a human made this ruling; not a human label)\nConsumer: "
     ) in out.decode()
 
     # A receipt pins one version: the v1 bytes of the same gate do not match it.
@@ -389,7 +393,9 @@ def test_cli_export_format_v2_round_trips_through_verify_export_with_trusted_rec
     assert (status, out) == (2, b"") and b"document digest does not match" in err
 
 
-def test_v2_receipt_names_the_type_and_a_v1_receipt_keeps_its_shape(ledger, capfdbinary):
+def test_v2_receipt_names_the_type_and_a_v1_receipt_names_the_relaying_seat(
+    ledger, capfdbinary
+):
     db, gates, _ = ledger
     for name, expected in (("human", "human_ruling"), ("closure", "non_ruling_closure"),
                            ("open", None)):
@@ -400,12 +406,20 @@ def test_v2_receipt_names_the_type_and_a_v1_receipt_keeps_its_shape(ledger, capf
     v1_receipt = stable_export.verify_export_receipt(
         stable_export.export_gates(db, gates["relayed"])
     )
+    # v1 carries no event type, but its receipt says who ruled and that a
+    # seat relayed it (usability review U3).
     assert set(v1_receipt["decision"]) == {
         "question", "state", "consumer", "selected_option", "binding_evidence",
+        "actor", "relayed",
     }
+    assert (v1_receipt["decision"]["actor"], v1_receipt["decision"]["relayed"]) == (
+        "operator+codex", True
+    )
 
     path = db.parent / "human-v2.json"
     path.write_bytes(stable_export.export_gates(db, gates["human"], format="v2"))
     status, out, err = _run(capfdbinary, "verify-export", str(path))
     assert status == 0 and not err
-    assert "State: approved\nTerminal event: human_ruling\nConsumer: " in out.decode()
+    assert ("State: approved\nTerminal event: human_ruling\nActor: 'operator'\n"
+            "Relayed: no (no seat in the actor; the OS account's own ruling)\nConsumer: "
+            ) in out.decode()
