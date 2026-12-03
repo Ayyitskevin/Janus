@@ -1228,6 +1228,15 @@ def raise_gate(
         refuse_control_text("option id", opt["id"])
         refuse_control_text("option label", opt["label"])
         refuse_control_text("option detail", opt.get("detail"), multiline=True)
+    # Refused here, before any write. The UNIQUE constraint caught it later, as
+    # "gate options are append-only. Run `janus show` on the gate", about a
+    # gate that did not exist.
+    offered: set[str] = set()
+    for opt in options or ():
+        if opt["id"] in offered:
+            raise JanusError(f"option id {opt['id']!r} is given twice; give each option "
+                             "its own id. Nothing was raised.")
+        offered.add(opt["id"])
     horizon = _horizon(horizon)
     if cites is not None and conn.execute(
         "SELECT 1 FROM gates WHERE id = ?", (cites,)
@@ -1651,15 +1660,22 @@ def effective_check(conn: sqlite3.Connection, gate_id: str, kind: str,
 
 
 TIMEOUT_EXIT = 124
+GIT_FATAL_EXIT = 128
 INTERRUPTED_EXIT = 130
 
 # Exits that mean the check did not measure anything. Read as "not yet" they
 # would turn a broken check into evidence of slack (independent review M3).
-# 126 and 127 are the shell's "found but not executable" and "not found".
+# 126 and 127 are the shell's "found but not executable" and "not found". 128
+# is git's exit when it dies before answering: a moved repository, a deleted
+# ref, an unknown revision. Checks are very often git commands, and a
+# `merge-base --is-ancestor` whose repository vanished read as "not yet". It is
+# not a signal exit (those are 128+n), and a check meaning "not yet" says so
+# with 1.
 BROKEN_EXITS = {
     TIMEOUT_EXIT: "timed out",
     126: "not executable",
     127: "command not found",
+    GIT_FATAL_EXIT: "fatal error (git exits 128 when it cannot run the command)",
     INTERRUPTED_EXIT: "interrupted",
 }
 
