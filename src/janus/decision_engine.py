@@ -7,13 +7,17 @@ append-only ``decision_prediction`` audit event tied to one pre-ruling context.
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import re
+import socket
 import sqlite3
+import stat
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Protocol
 
 from . import core
@@ -157,6 +161,57 @@ class InMemoryAdapter:
         )
 
 
+class _UnixHTTPConnection(http.client.HTTPConnection):
+    """HTTP over a Unix socket; `Host: localhost` satisfies Vulcan's loopback check."""
+
+    def __init__(self, path: str, timeout: float) -> None:
+        super().__init__("localhost", timeout=timeout)
+        self._socket_path = path
+
+    def connect(self) -> None:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self._socket_path)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+_MISSING_SOCKET = "no gateway socket at "
+
+
+def gateway_socket_finding(path: str) -> str | None:
+    """Why gate text must not be sent to the socket at `path`, or None if safe.
+
+    Over TCP loopback, any local account that binds Vulcan's port first while
+    the gateway is down receives every predicted gate's question and context
+    (independent review M6). A Unix socket is safe only when no other account
+    can create or replace it: it must be a socket owned by this process's uid,
+    inside a directory owned by this uid with mode 0700, on a path no other
+    account can rename (the same chain rule the ledger directory follows).
+    """
+    socket_path = Path(path)
+    finding = core._directory_chain_finding(socket_path.parent, private_leaf=True)
+    if finding:
+        return finding.replace("ledger directory", "gateway socket directory")
+    try:
+        info = socket_path.lstat()
+    except FileNotFoundError:
+        return f"{_MISSING_SOCKET}{socket_path}"
+    except OSError as exc:
+        return f"cannot inspect gateway socket {socket_path}: {exc.strerror or type(exc).__name__}"
+    if not stat.S_ISSOCK(info.st_mode):
+        return f"not a socket: {socket_path}"
+    if info.st_uid != core._effective_uid():
+        return (
+            f"gateway socket owner uid {info.st_uid} is not process uid "
+            f"{core._effective_uid()}: {socket_path}"
+        )
+    return None
+
+
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001
         return None
@@ -200,24 +255,37 @@ class VulcanAdapter:
         timeout_seconds: float = 90.0,
         max_tokens: int = 2048,
     ) -> None:
-        parsed = urllib.parse.urlsplit(base_url)
-        try:
-            port = parsed.port
-        except ValueError as exc:
-            raise JanusError("Vulcan base URL has an invalid port") from exc
-        if (
-            parsed.scheme != "http"
-            or parsed.hostname not in {"127.0.0.1", "::1"}
-            or parsed.username is not None
-            or parsed.password is not None
-            or parsed.path not in ("", "/")
-            or parsed.query
-            or parsed.fragment
-            or port is None
-        ):
-            raise JanusError(
-                "Vulcan adapter requires an explicit loopback HTTP origin with a port"
-            )
+        # `unix:/absolute/path/vulcan.sock` reaches Vulcan over a Unix socket
+        # that only this account can create (see gateway_socket_finding);
+        # TCP loopback reaches whoever holds the port.
+        self._socket_path: str | None = None
+        if base_url.startswith("unix:"):
+            socket_path = base_url[len("unix:"):]
+            if not socket_path.startswith("/") or "\x00" in socket_path:
+                raise JanusError(
+                    "Vulcan socket must be an absolute path: unix:/path/to/vulcan.sock"
+                )
+            self._socket_path = socket_path
+        else:
+            parsed = urllib.parse.urlsplit(base_url)
+            try:
+                port = parsed.port
+            except ValueError as exc:
+                raise JanusError("Vulcan base URL has an invalid port") from exc
+            if (
+                parsed.scheme != "http"
+                or parsed.hostname not in {"127.0.0.1", "::1"}
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in ("", "/")
+                or parsed.query
+                or parsed.fragment
+                or port is None
+            ):
+                raise JanusError(
+                    "Vulcan adapter requires an explicit loopback HTTP origin with a port, "
+                    "or unix:/path/to/vulcan.sock"
+                )
         if not _CODE_RE.fullmatch(model_alias):
             raise JanusError("Vulcan model must be a stable public alias")
         if not _SEAT_RE.fullmatch(seat):
@@ -245,21 +313,10 @@ class VulcanAdapter:
         # janus.canonical-json.v1 intentionally does not. Wire encoding is not a
         # ledger digest boundary, so use strict ordinary JSON here.
         data = _wire_json(payload) if payload is not None else None
-        request = urllib.request.Request(
-            self.base_url + path,
-            data=data,
-            method="POST" if payload is not None else "GET",
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-        )
-        try:
-            with self._opener.open(request, timeout=self.timeout_seconds) as response:
-                raw = response.read(_MAX_HTTP_BYTES + 1)
-        except urllib.error.HTTPError as exc:
-            raise InferenceFailure(f"http.{exc.code}") from exc
-        except urllib.error.URLError as exc:
-            raise InferenceFailure("gateway.unreachable") from exc
-        except TimeoutError as exc:
-            raise InferenceFailure("gateway.timeout") from exc
+        if self._socket_path is not None:
+            raw = self._request_over_socket(path, data)
+        else:
+            raw = self._request_over_tcp(path, data)
         if len(raw) > _MAX_HTTP_BYTES:
             raise InferenceFailure("gateway.response_too_large")
         try:
@@ -269,6 +326,53 @@ class VulcanAdapter:
         if not isinstance(parsed, dict):
             raise InferenceFailure("gateway.invalid_envelope")
         return parsed
+
+    def _request_over_tcp(self, path: str, data: bytes | None) -> bytes:
+        request = urllib.request.Request(
+            self.base_url + path,
+            data=data,
+            method="POST" if data is not None else "GET",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+        )
+        try:
+            with self._opener.open(request, timeout=self.timeout_seconds) as response:
+                return response.read(_MAX_HTTP_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            raise InferenceFailure(f"http.{exc.code}") from exc
+        except urllib.error.URLError as exc:
+            raise InferenceFailure("gateway.unreachable") from exc
+        except TimeoutError as exc:
+            raise InferenceFailure("gateway.timeout") from exc
+
+    def _request_over_socket(self, path: str, data: bytes | None) -> bytes:
+        # Checked before every request, so nothing is sent to a socket another
+        # account could have created; the 0700 directory keeps it that way
+        # until the connect below.
+        finding = gateway_socket_finding(self._socket_path)
+        if finding is not None:
+            # A missing socket is a gateway that is down; anything else is a
+            # socket another account could have made.
+            down = finding.startswith(_MISSING_SOCKET)
+            raise InferenceFailure("gateway.unreachable" if down else "gateway.unsafe_socket")
+        connection = _UnixHTTPConnection(self._socket_path, self.timeout_seconds)
+        try:
+            connection.request(
+                "POST" if data is not None else "GET",
+                path,
+                body=data,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+            )
+            response = connection.getresponse()
+            if not 200 <= response.status < 300:
+                # Includes redirects, which the TCP path also never follows.
+                raise InferenceFailure(f"http.{response.status}")
+            return response.read(_MAX_HTTP_BYTES + 1)
+        except TimeoutError as exc:
+            raise InferenceFailure("gateway.timeout") from exc
+        except (OSError, http.client.HTTPException) as exc:
+            raise InferenceFailure("gateway.unreachable") from exc
+        finally:
+            connection.close()
 
     def complete(
         self,
