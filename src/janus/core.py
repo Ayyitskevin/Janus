@@ -1418,8 +1418,7 @@ def get_gate(conn: sqlite3.Connection, gate_id: str) -> dict | None:
     r = conn.execute("SELECT * FROM rulings WHERE gate_id = ?", (gate_id,)).fetchone()
     gate["ruling"] = dict(r) if r else None
     gate["state"] = r["state"] if r else "open"
-    # SQLite stores the flag as 0/1; every JSON view of a gate prints a boolean.
-    gate["options"] = [{**dict(o), "recommended": bool(o["recommended"])} for o in conn.execute(
+    gate["options"] = [dict(o) for o in conn.execute(
         "SELECT * FROM gate_options WHERE gate_id = ? ORDER BY position", (gate_id,))]
     gate["observations"] = [dict(o) for o in conn.execute(
         "SELECT * FROM observations WHERE gate_id = ? ORDER BY at DESC LIMIT 5",

@@ -173,8 +173,8 @@ Under `--json` the preview of stored commands and any prompt go to stderr, so
 stdout is one JSON object. `--json` never implies `--yes`: an unattended caller
 still passes `--yes`, after reading the preview. Like `list --json` and
 `show --json`, these are diagnostic views, not the versioned export contract;
-keys may be added. Option `recommended` flags are JSON booleans in every gate
-view.
+keys may be added, but existing keys keep their types (option `recommended`
+stays `1`/`0`).
 
 For a decision that another agent may resume, save a request ID in the work
 packet before the first raise. Use the same ID and decision on every attempt:

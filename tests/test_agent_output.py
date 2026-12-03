@@ -2,8 +2,9 @@
 
 Usability review 2026-12-03 (U9-U11):
 - U9: `board` and `check` had no JSON; every failure, a busy ledger included,
-  exited 2; `raise --json --quiet` silently printed only the id; option
-  `recommended` was 1/0; a git check that died (exit 128) read as "not yet".
+  exited 2; `raise --json --quiet` silently printed only the id; a git check
+  that died (exit 128) read as "not yet". Option `recommended` deliberately
+  stays 1/0, because an existing reader consumes `list --json`.
 - U10: a duplicate `--option` id was refused as "gate options are append-only.
   Run `janus show` on the gate" with no gate in existence; the option format
   was undocumented; a horizon already past was accepted silently.
@@ -300,7 +301,9 @@ def test_raise_json_and_quiet_together_are_refused(tmp_path):
     assert _gate_count(db) == 0
 
 
-def test_option_recommended_is_a_json_boolean(tmp_path):
+def test_option_recommended_keeps_its_integer_shape(tmp_path):
+    # Beacon's legacy reader consumes `list --json` (ROADMAP), so the 1/0 flag
+    # it was built against stays as it is; JSON views gain keys, never retype them.
     db = tmp_path / "ledger.db"
     raised = _janus(db, *RAISE, "--option", "renew*:Renew now", "--option", "wait:Wait",
                     "--json")
@@ -310,8 +313,8 @@ def test_option_recommended_is_a_json_boolean(tmp_path):
 
     for options in (json.loads(raised.stdout)["options"], json.loads(shown.stdout)["options"],
                     json.loads(listed.stdout)[0]["options"]):
-        assert [option["recommended"] for option in options] == [True, False]
-        assert all(isinstance(option["recommended"], bool) for option in options)
+        assert [option["recommended"] for option in options] == [1, 0]
+        assert not any(isinstance(option["recommended"], bool) for option in options)
 
 
 # ------------------------------------------------------- a broken git check --
