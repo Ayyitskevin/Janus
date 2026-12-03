@@ -268,7 +268,10 @@ def _binding_trouble(gate: dict) -> core.BindingCheck | None:
     if not gate["binding_sha256"] or gate["binding_kind"] == "text":
         return None
     check = core.check_binding(gate)
-    return check if check.status in ("drift", "cannot_verify") else None
+    return check if check.status in _BINDING_TROUBLE else None
+
+
+_BINDING_TROUBLE = ("drift", "cannot_verify")
 
 
 def cmd_show(a, conn) -> int:
@@ -1467,9 +1470,15 @@ def cmd_board(a, conn) -> int:
         promised.append({"g": g, "secs": secs, "age": age, "status": status,
                          "observation": observation})
     promised.sort(key=lambda r: (r["status"] != "not landed", -r["secs"]))
-    # Every gate on the board whose binding no longer holds, in one line (U5).
-    binding_trouble = [(r["g"]["id"], t.status) for r in rows + promised
-                        if (t := _binding_trouble(r["g"])) is not None]
+    # One binding re-check per gate feeds both the text marker and `--json`,
+    # so the two views cannot disagree (U5). Every gate on the board whose
+    # binding no longer holds is named in one line.
+    binding_trouble = []
+    for r in rows + promised:
+        r["binding_status"] = core.check_binding(r["g"]).status
+        # Same rule as `_binding_trouble`, without re-checking the binding.
+        if r["g"]["binding_kind"] != "text" and r["binding_status"] in _BINDING_TROUBLE:
+            binding_trouble.append((r["g"]["id"], r["binding_status"]))
 
     if as_json:
         # Built from the same sorted rows the text renders below, so the two

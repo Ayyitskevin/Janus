@@ -169,7 +169,9 @@ An agent that polls can read the board and run checks as data too:
   `state`, `horizon`, `overdue`, how long it has waited (`waiting_seconds`, or
   `since_approval_seconds` once approved), and the evidence behind its row in
   `decay_evidence` or `delivery_evidence`: `status`, `exit_code`, `verdict`,
-  `observed_at` and `observation_age_seconds`. With `--check`, `checks` holds
+  `observed_at` and `observation_age_seconds`. Open and promised gates also
+  carry `binding_status` (`match`, `drift`, `cannot_verify` or `unbound`), the
+  same re-check `show --json` reports. With `--check`, `checks` holds
   the outcome of each check that ran; without it, `checks` is `null`.
 - `janus check <id> --json` prints the outcome of one run: `exit_code`,
   `status`, `verdict`, `output`, and `recorded`, which is true once the command
