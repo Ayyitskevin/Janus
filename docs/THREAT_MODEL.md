@@ -233,10 +233,17 @@ never sent to or invoked by the model.
 
 The M6 adapter accepts only an explicit loopback origin, disables proxy and
 redirect handling, refuses Vulcan's hosted providers before sending a prompt,
-and sends no tools or credentials. Model output is a closed
-three-field JSON document. Raw output is hashed but not retained; malformed or
-empty output, service errors, and context drift become an attributed shadow
-abstention. The adapter never retries or changes aliases.
+and sends no tools or credentials. Loopback is not authentication: over TCP the
+adapter reaches whatever process holds the port, so any local account that
+binds Vulcan's port while the gateway is down receives every predicted gate's
+question and context (independent review M6). `--base-url unix:/path/vulcan.sock`
+closes that: before every request the adapter requires a socket owned by its
+own uid, inside a 0700 directory owned by its uid, on a path no other account
+can rename, and sends nothing otherwise (`gateway.unsafe_socket`). It needs a
+Vulcan that serves that socket; until then the TCP default remains exposed.
+Model output is a closed three-field JSON document. Raw output is hashed but
+not retained; malformed or empty output, service errors, and context drift
+become an attributed shadow abstention. The adapter never retries or changes aliases.
 
 **Poisoned learning history.** A prediction agreeing with a later prediction is
 not evidence about the operator. Only attributed human rulings label operator

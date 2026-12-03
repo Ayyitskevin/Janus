@@ -1689,7 +1689,10 @@ def build_parser() -> argparse.ArgumentParser:
     pred.add_argument("--model", default="simple",
                       help="local Ollama-backed Vulcan alias (default: simple)")
     pred.add_argument("--base-url", default="http://127.0.0.1:8140",
-                      help="explicit loopback Vulcan origin")
+                      help="Vulcan origin: unix:/path/vulcan.sock (a socket you own in a "
+                           "0700 directory, which no other account can impersonate), or "
+                           "an explicit loopback http origin, which reaches whatever "
+                           "process holds the port")
     pred.add_argument("--timeout", type=float, default=90.0,
                       help="single-call timeout in seconds (max 120)")
     pred.add_argument("--max-tokens", type=int, default=2048,
