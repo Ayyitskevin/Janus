@@ -2386,7 +2386,7 @@ def test_decide_still_rules_on_drifted_bytes_when_told_to(tmp_path):
     g = _gate(conn, binding=core.resolve_binding("file", str(art)))
     art.write_text("v2")
 
-    r = _cli(db, "decide", g, "--approve", "--reason", "I re-read it", "--yes")
+    r = _cli(db, "decide", g, "--approve", "--reason", "I re-read it", "--accept-drift")
     assert r.returncode == 0, r.stderr
     gate = core.get_gate(core.connect(db), g)
     assert gate["state"] == "approved"

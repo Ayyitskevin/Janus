@@ -137,9 +137,11 @@ def test_drifted_bytes_still_need_confirmation(bound, capsys):
 
     assert _decide(db, gid) == 2
     assert _gate(db, gid)["state"] == "open"
-    assert "without --yes" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    # The reviewed digest is the confirmation to prefer, so it is named first.
+    assert err.index("--expect-sha256") < err.index("--accept-drift")
 
-    assert _decide(db, gid, "--yes") == 0
+    assert _decide(db, gid, "--accept-drift") == 0
     assert _gate(db, gid)["ruling"]["bound_sha256"] == _sha(b"v2")
 
 
