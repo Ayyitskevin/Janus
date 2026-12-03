@@ -43,8 +43,11 @@ export contract, and anything that would create a cross-module seam.
 
 - **State** lives in migrated SQLite. A ruling and its binding digest are the
   durable human record; a delegated verdict, its delegation, and their binding
-  digests are the durable machine record. The artifact itself is never state
-  here. Human and machine authority provenance must remain distinguishable.
+  digests will be the durable machine record once ADR 0006's delegation stage
+  exists (none is implemented yet: today the only machine records are shadow
+  predictions, which can never close a gate). The artifact itself is never
+  state here. Human and machine authority provenance must remain
+  distinguishable.
 - **Feedback** lives in structured errors, audit rows, `doctor`, and tests.
 - **Deleting** a gate or ruling must fail — consumers cite them.
 - **Timing**: decay checks are observations taken at a moment, never state

@@ -565,6 +565,7 @@ def test_export_neither_creates_the_main_database_nor_migrates_a_ledger(tmp_path
 
     stale = tmp_path / "stale.db"
     conn = core.connect(stale)
+    conn.execute("DROP TRIGGER schema_migrations_no_delete")  # a forger's first step (0008)
     conn.execute("DELETE FROM schema_migrations WHERE version = '0002_check_revisions'")
     conn.commit()
     conn.close()

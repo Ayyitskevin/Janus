@@ -521,6 +521,7 @@ def test_doctor_does_not_mislabel_migration_integrity_as_storage(tmp_path, capsy
 
     db = tmp_path / "janus.db"
     conn = core.connect(db)
+    conn.execute("DROP TRIGGER schema_migrations_no_update")  # a forger's first step (0008)
     conn.execute("UPDATE schema_migrations SET checksum = 'tampered'")
     conn.commit()
     conn.close()
@@ -1131,6 +1132,7 @@ def test_a_seat_label_cannot_smuggle_another_identity(monkeypatch):
 
 # ------------------------------------------------------------- migrations ---
 def test_an_edited_applied_migration_is_refused(conn, tmp_path, monkeypatch):
+    conn.execute("DROP TRIGGER schema_migrations_no_update")  # a forger's first step (0008)
     conn.execute("UPDATE schema_migrations SET checksum = 'tampered'")
     conn.commit()
     with pytest.raises(JanusError, match="has changed since it was applied"):

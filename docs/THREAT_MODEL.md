@@ -54,7 +54,10 @@ snapshot equal to the backup's migration history, counts, and canonical content
 digests. It repeats freshness after redirecting the active CLI to a fail-closed
 maintenance environment and uses `lsof` to refuse while another process still
 holds the database family open. Only then may it repair the family to
-`0700`/`0600` and run the exact rehearsed migration.
+`0700`/`0600` and run the exact rehearsed migration. The migration history
+those checks compare is itself append-only from migration 0008: an applied
+version's row cannot be updated, deleted or replaced, and `doctor` reports a
+removed guard.
 
 `apply --yes` acknowledges displayed filesystem and database effects; it is not
 proof of authority, and the rollout never reads Janus to decide whether it may

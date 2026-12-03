@@ -168,6 +168,8 @@ def test_snapshot_refuses_inconsistent_raise_mapping_migration(tmp_path, remove)
         if remove == "mapping_table":
             connection.execute("DROP TABLE raise_requests")
         else:
+            # A writer with file access removes the guard first (0008).
+            connection.execute("DROP TRIGGER schema_migrations_no_delete")
             connection.execute(
                 "DELETE FROM schema_migrations WHERE version = '0006_raise_request_id'"
             )
@@ -1480,7 +1482,7 @@ def test_recovery_after_migration_restores_code_but_never_the_database(
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-    assert migrations_before_recovery[-1] == "0007_insert_conflicts_refused"
+    assert migrations_before_recovery[-1] == "0008_migration_history_append_only"
 
     plan = apply_upgrade.inspect_recovery(
         install_root=case["install_root"],
@@ -1630,6 +1632,7 @@ def test_end_to_end_rollout_activates_exact_candidate_and_retains_rollback(
         "0005_shadow_predictions",
         "0006_raise_request_id",
         "0007_insert_conflicts_refused",
+        "0008_migration_history_append_only",
     ]
     assert Path(receipt["rollback"]["code_environment"]).is_dir()
     assert Path(receipt["rollback"]["database_backup"]).is_file()

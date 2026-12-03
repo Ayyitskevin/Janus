@@ -144,6 +144,7 @@ def test_lookup_neither_creates_a_ledger_nor_repairs_migration_history(tmp_path,
     assert not db.exists()
 
     with closing(core.connect(db)) as conn:
+        conn.execute("DROP TRIGGER schema_migrations_no_delete")  # a forger's first step
         conn.execute("DELETE FROM schema_migrations WHERE version = '0002_check_revisions'")
         conn.commit()
     assert cli.main(args) != 0
