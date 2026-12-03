@@ -29,6 +29,7 @@ Issues = "https://github.com/Ayyitskevin/Janus/issues"
 [project.optional-dependencies]
 test = [
     "build==1.6.1",
+    "coverage==7.18.0",
     "jsonschema==4.26.0",
     "pytest==9.2.0",
     "ruff==0.17.6",
@@ -58,3 +59,15 @@ target-version = "py311"
 
 [tool.ruff.lint]
 select = ["E", "F"]
+
+# Measurement only (scripts/coverage.sh); Janus sets no coverage floor.
+# `patch = ["subprocess"]` also measures the many tests that drive
+# `python -m janus.cli` in a child process, which an in-process run misses.
+[tool.coverage.run]
+source_pkgs = ["janus"]
+branch = true
+parallel = true
+patch = ["subprocess"]
+
+[tool.coverage.report]
+skip_empty = true

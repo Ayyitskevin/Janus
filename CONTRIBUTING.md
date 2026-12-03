@@ -60,6 +60,12 @@ the CLI entry point, and compares packaged migrations with source. Record the
 observed test count and command outcomes in the pull request; “should pass” is
 not evidence.
 
+Tests always import the checkout's `src/janus`: `tests/conftest.py` puts it
+first and refuses to run if another installed `janus` would be imported. To
+measure coverage, including the CLI code tests run in `python -m janus.cli`
+subprocesses, run `./scripts/coverage.sh` after installing the `test` extra.
+It reports and never fails the build; Janus sets no coverage floor.
+
 Tests should exercise behavior through the same interface a caller uses and
 should fail when the protected invariant is removed. Changes to the gate state
 machine, binding semantics, append-only triggers, migration history, seat
