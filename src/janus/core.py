@@ -1409,7 +1409,8 @@ def get_gate(conn: sqlite3.Connection, gate_id: str) -> dict | None:
     r = conn.execute("SELECT * FROM rulings WHERE gate_id = ?", (gate_id,)).fetchone()
     gate["ruling"] = dict(r) if r else None
     gate["state"] = r["state"] if r else "open"
-    gate["options"] = [dict(o) for o in conn.execute(
+    # SQLite stores the flag as 0/1; every JSON view of a gate prints a boolean.
+    gate["options"] = [{**dict(o), "recommended": bool(o["recommended"])} for o in conn.execute(
         "SELECT * FROM gate_options WHERE gate_id = ? ORDER BY position", (gate_id,))]
     gate["observations"] = [dict(o) for o in conn.execute(
         "SELECT * FROM observations WHERE gate_id = ? ORDER BY at DESC LIMIT 5",
@@ -1651,15 +1652,22 @@ def effective_check(conn: sqlite3.Connection, gate_id: str, kind: str,
 
 
 TIMEOUT_EXIT = 124
+GIT_FATAL_EXIT = 128
 INTERRUPTED_EXIT = 130
 
 # Exits that mean the check did not measure anything. Read as "not yet" they
 # would turn a broken check into evidence of slack (independent review M3).
-# 126 and 127 are the shell's "found but not executable" and "not found".
+# 126 and 127 are the shell's "found but not executable" and "not found". 128
+# is git's exit when it dies before answering: a moved repository, a deleted
+# ref, an unknown revision. Checks are very often git commands, and a
+# `merge-base --is-ancestor` whose repository vanished read as "not yet". It is
+# not a signal exit (those are 128+n), and a check meaning "not yet" says so
+# with 1.
 BROKEN_EXITS = {
     TIMEOUT_EXIT: "timed out",
     126: "not executable",
     127: "command not found",
+    GIT_FATAL_EXIT: "fatal error (git exits 128 when it cannot run the command)",
     INTERRUPTED_EXIT: "interrupted",
 }
 

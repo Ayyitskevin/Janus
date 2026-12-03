@@ -24,6 +24,7 @@ janus --seat <seat> raise "<one sentence a tired human can answer>" \
 
 janus                      # the one screen: what is waiting, how long, what worsens
 janus board --all          # explicit board command; show rows below the first screen
+janus board --json         # the same board as one JSON object, for an agent to poll
 janus list --unmeasured-delivery  # approved decisions with no delivery check
 janus show <id>            # detail, and whether the binding still holds
 janus check <id>           # preview one stored command, confirm, then observe
@@ -139,10 +140,39 @@ The diagnostic shape is also available where an agent most needs it: `raise`, `d
 `withdraw`, `expire`, and `supersede` accept `--json` and print the gate as one object on
 stdout (the same shape as `show --json`), with the advice lines on stderr — so the id of a
 gate you just raised comes back as data, not as prose to parse. For plain command
-substitution, `raise --quiet` prints the bare id and nothing else on stdout. Capture it
+substitution, `raise --quiet` prints the bare id and nothing else on stdout. `--json` and
+`--quiet` together are refused, rather than one silently winning. Capture it
 into a lowercase name: under zsh, `GID`/`UID`/`EGID`/`EUID` are special parameters and
 assigning `GID=$(janus raise ...)` calls setgid(2), which fails with "(eval):1: failed to
 change group ID: operation not permitted" — a shell behavior, never a Janus one.
+
+An agent that polls can read the board and run checks as data too:
+
+- `janus board --json` prints one object: `counts` and a `gates` array in the
+  board's own order. Open gates come first, sorted as the board sorts them; then
+  approved gates whose delivery check has not yet succeeded (`delivery_state`
+  `promised`); then approved gates with no delivery check (`unmeasured`), which
+  the text board only counts. A gate whose delivery check succeeded has left
+  both views. Nothing is folded. Each gate carries `id`, `question`, `kind`,
+  `state`, `horizon`, `overdue`, how long it has waited (`waiting_seconds`, or
+  `since_approval_seconds` once approved), and the evidence behind its row in
+  `decay_evidence` or `delivery_evidence`: `status`, `exit_code`, `verdict`,
+  `observed_at` and `observation_age_seconds`. With `--check`, `checks` holds
+  the outcome of each check that ran; without it, `checks` is `null`.
+- `janus check <id> --json` prints the outcome of one run: `exit_code`,
+  `status`, `verdict`, `output`, and `recorded`, which is true once the command
+  has started, because from then on its observation is always recorded.
+  `status` uses the board's words: `landed`, `not yet` or `broken` for decay;
+  `delivered`, `not landed` or `broken` for delivery. `check` exits 0 whenever
+  the check ran and was recorded, whatever the check itself reported, so read
+  the answer from the JSON.
+
+Under `--json` the preview of stored commands and any prompt go to stderr, so
+stdout is one JSON object. `--json` never implies `--yes`: an unattended caller
+still passes `--yes`, after reading the preview. Like `list --json` and
+`show --json`, these are diagnostic views, not the versioned export contract;
+keys may be added. Option `recommended` flags are JSON booleans in every gate
+view.
 
 For a decision that another agent may resume, save a request ID in the work
 packet before the first raise. Use the same ID and decision on every attempt:
@@ -264,6 +294,15 @@ Four fields are mandatory and the schema refuses a gate without them. Bind the
 bytes with `--bind-kind file|git|text --bind <locator>`; offer alternatives with
 repeatable `--option id:label[:detail]`, marking your recommendation with a
 trailing `*` on the id. Full guidance lives in the fleet `janus` skill.
+
+### Exit codes
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Done. `check` and `board --check` exit 0 whatever the checks reported. |
+| 1 | `doctor` found a problem. |
+| 2 | Refused, with a sentence on stderr: bad input, a rule Janus enforces, a failed `verify-export`, or a usage error. Change something before retrying. |
+| 75 | The ledger was busy: another process held its write lock. Nothing was refused; retry the same command. Give a `raise` the same `--request-id` on every attempt, so a retry can never create a second gate. |
 
 ## Development
 

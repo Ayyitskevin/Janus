@@ -115,6 +115,14 @@ def _fmt_gate_line(g: dict) -> str:
 
 
 def cmd_raise(a, conn) -> int:
+    if a.json and a.quiet:
+        # Each flag defines stdout on its own, and quiet silently won. A caller
+        # parsing JSON got a bare id, so this is refused before anything runs.
+        raise JanusError(
+            "--json and --quiet each decide what stdout carries; pass one of them: "
+            "--json for the raised gate as one JSON object, or --quiet for its bare id. "
+            "Nothing was raised."
+        )
     actor = core.seat_actor(a.seat)
     binding = core.resolve_binding(a.bind_kind, a.bind)
     options = []
@@ -873,19 +881,27 @@ def _effective_command(gate: dict, kind: str) -> str | None:
     return gate["effective_decay_check" if kind == "decay" else "effective_delivery_check"]
 
 
-def _preview_and_confirm_checks(pending: list[tuple[dict, str]], *, yes: bool) -> bool:
-    """Display executable ledger text in full, then obtain consent to run it."""
-    print(f"about to run {len(pending)} command(s) stored in the ledger:")
+def _preview_and_confirm_checks(pending: list[tuple[dict, str]], *, yes: bool,
+                                out=None) -> bool:
+    """Display executable ledger text in full, then obtain consent to run it.
+
+    `out` is where the preview and prompt go: stdout normally, stderr under
+    --json so that stdout stays one JSON object. Consent is the same either way:
+    --json never implies --yes.
+    """
+    out = sys.stdout if out is None else out
+    print(f"about to run {len(pending)} command(s) stored in the ledger:", file=out)
     for gate, kind in pending:
         # Stored text may contain carriage returns, ANSI escapes, bidi marks,
         # or other terminal controls.  ascii() is reversible for the Python
         # string and emits only inert ASCII, including escaped backslashes, so
         # the preview cannot repaint a benign command over a hidden prefix.
-        print(f"  {gate['id']}  {kind:<8}  {ascii(_effective_command(gate, kind))}")
+        print(f"  {gate['id']}  {kind:<8}  {ascii(_effective_command(gate, kind))}",
+              file=out)
     # In a terminal, newlines are normally enough. An unattended caller may be
     # streaming stdout, though, so make the preview observable before crossing
     # the execution boundary rather than merely ordering two buffered writes.
-    sys.stdout.flush()
+    out.flush()
     if not yes:
         if not sys.stdin.isatty():
             raise JanusError(
@@ -894,11 +910,49 @@ def _preview_and_confirm_checks(pending: list[tuple[dict, str]], *, yes: bool) -
                 "someone else wrote."
             )
         noun = "it" if len(pending) == 1 else "them"
-        if input(f"run {noun}? [y/N] ").strip().lower() not in ("y", "yes"):
-            print("nothing run.")
+        prompt = f"run {noun}? [y/N] "
+        if out is sys.stdout:
+            answer = input(prompt)
+        else:
+            print(prompt, end="", file=out, flush=True)
+            answer = input()
+        if answer.strip().lower() not in ("y", "yes"):
+            print("nothing run.", file=out)
             return False
-    print()
+    print(file=out)
     return True
+
+
+def _observed_status(kind: str, exit_code: int) -> str:
+    """The board's word for one observation: the vocabulary `--json` reports."""
+    if exit_code == 0:
+        return "landed" if kind == "decay" else "delivered"
+    if exit_code in _BROKEN_EXITS:
+        return "broken"
+    return "not yet" if kind == "decay" else "not landed"
+
+
+def _check_outcome(gate_id: str, kind: str, command: str | None,
+                   result: dict | None, *, error: str | None = None) -> dict:
+    """One check run as data, for `check --json` and `board --check --json`.
+
+    `recorded` is true exactly when the command started: from then on
+    core.observe records it whatever happens. A refusal before that point
+    (a revised command, a declined prompt) ran nothing and recorded nothing.
+    `command` is the previewed one; core.observe runs nothing else.
+    """
+    code = None if result is None else result["exit_code"]
+    return {
+        "gate_id": gate_id,
+        "kind": kind,
+        "command": command,
+        "recorded": result is not None,
+        "exit_code": code,
+        "status": None if code is None else _observed_status(kind, code),
+        "verdict": None if code is None else core.check_verdict(kind, code),
+        "output": None if result is None else result["output"],
+        "error": error,
+    }
 
 
 def cmd_check(a, conn) -> int:
@@ -913,7 +967,13 @@ def cmd_check(a, conn) -> int:
     command = _effective_command(gate, a.kind)
     if not command:
         raise JanusError(f"gate {a.gate_id} carries no {a.kind} check")
-    if not _preview_and_confirm_checks([(gate, a.kind)], yes=a.yes):
+    as_json = getattr(a, "json", False)
+    if not _preview_and_confirm_checks([(gate, a.kind)], yes=a.yes,
+                                       out=sys.stderr if as_json else None):
+        if as_json:
+            print(json.dumps(_check_outcome(
+                a.gate_id, a.kind, command, None,
+                error="the prompt was declined; nothing ran"), indent=2))
         return 0
     result = core.observe(
         conn,
@@ -922,6 +982,12 @@ def cmd_check(a, conn) -> int:
         core.seat_actor(a.seat),
         expected_command=command,
     )
+    # The exit status stays 0 whatever the check reported: it describes this
+    # command (the check ran and was recorded), not the check's answer. Read the
+    # answer from `exit_code` and `status`.
+    if as_json:
+        print(json.dumps(_check_outcome(a.gate_id, a.kind, command, result), indent=2))
+        return 0
     verdict = core.check_verdict(a.kind, result["exit_code"])
     print(f"{a.kind} check: exit={result['exit_code']} ({verdict})")
     if result["output"]:
@@ -963,10 +1029,7 @@ def _decay_evidence(conn, g: dict) -> tuple[str, dict | None]:
     """
     obs = core.latest_decay_observation(conn, g["id"])
     if obs:
-        if obs["exit_code"] == 0:
-            return "landed", obs
-        status = "broken" if obs["exit_code"] in _BROKEN_EXITS else "not yet"
-        return status, obs
+        return _observed_status("decay", obs["exit_code"]), obs
     status = "unchecked" if g["effective_decay_check"] else "unmeasured"
     return status, None
 
@@ -982,10 +1045,7 @@ def _delivery_evidence(conn, g: dict) -> tuple[str, dict | None]:
     """
     obs = core.latest_delivery_observation(conn, g["id"])
     if obs:
-        if obs["exit_code"] == 0:
-            return "delivered", obs
-        status = "broken" if obs["exit_code"] in _BROKEN_EXITS else "not landed"
-        return status, obs
+        return _observed_status("delivery", obs["exit_code"]), obs
     return "unchecked", None
 
 
@@ -1020,22 +1080,106 @@ def _visible_board_rows(total: int, budget: int) -> int:
     return 0
 
 
+def _evidence_document(kind: str, status: str, observation: dict | None) -> dict:
+    """What the board knows about one gate's decay or delivery, as data."""
+    if observation is None:
+        return {"status": status, "exit_code": None, "verdict": None,
+                "observed_at": None, "observation_age_seconds": None}
+    return {
+        "status": status,
+        "exit_code": observation["exit_code"],
+        "verdict": core.check_verdict(kind, observation["exit_code"]),
+        "observed_at": observation["at"],
+        "observation_age_seconds": _age(observation["at"])[0],
+    }
+
+
+def _board_document(rows: list[dict], promised: list[dict], unwatched: list[dict],
+                    checks: list[dict] | None) -> dict:
+    """`board --json`: every gate the board accounts for, in the board's order.
+
+    Open gates first, sorted exactly as the text board sorts them; then approved
+    gates whose delivery check has not yet succeeded (`promised`); then approved
+    gates with no delivery check (`unmeasured`), which the text board counts and
+    points at `list --unmeasured-delivery`. A gate whose delivery check
+    succeeded has left the board in both views. Nothing is folded.
+    """
+    def entry(g: dict, row: dict | None) -> dict:
+        item = {
+            "id": g["id"],
+            "state": g["state"],
+            "kind": g["kind"],
+            "question": g["question"],
+            "decay": g["decay"],
+            "consumer": g["consumer"],
+            "raised_by": g["raised_by"],
+            "raised_at": g["raised_at"],
+            "ruled_at": g["ruling"]["ruled_at"] if g["ruling"] else None,
+            "horizon": g["horizon"],
+            "overdue": False,
+            "waiting_seconds": None,
+            "since_approval_seconds": None,
+            "decay_evidence": None,
+            "delivery_state": None,
+            "delivery_evidence": None,
+        }
+        # Binding status is computed where the text board computes its drift
+        # marker; when a row carries one, JSON reports the same value.
+        if row is not None and "binding_status" in row:
+            item["binding_status"] = row["binding_status"]
+        return item
+
+    gates = []
+    for r in rows:
+        item = entry(r["g"], r)
+        item.update(overdue=r["overdue"], waiting_seconds=r["secs"],
+                    decay_evidence=_evidence_document("decay", r["status"], r["observation"]))
+        gates.append(item)
+    for r in promised:
+        item = entry(r["g"], r)
+        evidence = _evidence_document("delivery", r["status"], r["observation"])
+        evidence["check"] = r["g"]["effective_delivery_check"]
+        item.update(since_approval_seconds=r["secs"], delivery_state="promised",
+                    delivery_evidence=evidence)
+        gates.append(item)
+    for g in unwatched:
+        item = entry(g, None)
+        item.update(since_approval_seconds=_age(g["ruling"]["ruled_at"])[0],
+                    delivery_state="unmeasured")
+        gates.append(item)
+    return {
+        "generated_at": core.now(),
+        "counts": {"waiting": len(rows), "promised": len(promised),
+                   "unmeasured_delivery": len(unwatched)},
+        "gates": gates,
+        "checks": checks,
+    }
+
+
 def cmd_board(a, conn) -> int:
     seat = core.seat_actor(a.seat)
+    as_json = getattr(a, "json", False)
+    # Under --json, stdout carries one object and everything else goes to stderr.
+    notes = sys.stderr if as_json else sys.stdout
+    checks = None  # the outcome of each check --check ran; None without --check
 
     def run(gate, kind):
+        command = _effective_command(gate, kind)
         try:
-            core.observe(
+            result = core.observe(
                 conn,
                 gate["id"],
                 kind,
                 seat,
-                expected_command=_effective_command(gate, kind),
+                expected_command=command,
             )
         except (JanusError, OSError) as e:
             print(f"{kind} check failed to run for {gate['id']}: {e}", file=sys.stderr)
+            return _check_outcome(gate["id"], kind, command, None, error=str(e))
+        return _check_outcome(gate["id"], kind, command, result)
 
     if a.check:
+        checks = []
         # On demand, never on a timer (M2). An observation records an exit
         # status; it never changes a gate's state — which is exactly why it is
         # safe to run these against gates that are already closed.
@@ -1052,12 +1196,11 @@ def cmd_board(a, conn) -> int:
         pending += [(g, "delivery") for g in core.list_gates(conn, state="approved")
                     if g["effective_delivery_check"]]
         if not pending:
-            print("no checks to run — no open gate carries one.\n")
-        else:
-            if not _preview_and_confirm_checks(pending, yes=a.yes):
-                return 0
-            for g, kind in pending:
-                run(g, kind)
+            print("no checks to run — no open gate carries one.\n", file=notes)
+        elif _preview_and_confirm_checks(pending, yes=a.yes, out=notes):
+            checks = [run(g, kind) for g, kind in pending]
+        elif not as_json:
+            return 0
 
     rows = []
     for g in core.list_gates(conn, state="open"):
@@ -1073,13 +1216,14 @@ def cmd_board(a, conn) -> int:
     # effect may never have arrived, and nothing else in the fleet was watching
     # that gap. Resource delivery forced the feature; live adoption showed the
     # same gap on authority gates whose approved edits were not observable.
-    promised, unwatched = [], 0
+    promised, unwatched, unwatched_gates = [], 0, []
     for g in core.list_gates(conn, state="approved"):
         if not g["effective_delivery_check"]:
             # An approved gate without a check cannot ever be shown to have
             # landed. Counted, not listed: a row nothing can clear would sit
             # there forever and train the reader to skip the section.
             unwatched += 1
+            unwatched_gates.append(g)
             continue
         status, observation = _delivery_evidence(conn, g)
         if status == "delivered":
@@ -1088,6 +1232,12 @@ def cmd_board(a, conn) -> int:
         promised.append({"g": g, "secs": secs, "age": age, "status": status,
                          "observation": observation})
     promised.sort(key=lambda r: (r["status"] != "not landed", -r["secs"]))
+
+    if as_json:
+        # Built from the same sorted rows the text renders below, so the two
+        # views cannot disagree; JSON is never folded.
+        print(json.dumps(_board_document(rows, promised, unwatched_gates, checks), indent=2))
+        return 0
 
     unwatched_hint = f"  Unmeasured approvals: {unwatched} · janus list --unmeasured-delivery"
     if not rows and not promised:
@@ -1600,10 +1750,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="reuse the original gate when retrying this decision on this ledger")
     r.add_argument("--json", action="store_true",
                    help="print the raised gate as JSON (the shape `show --json` prints); "
-                        "advice goes to stderr so stdout is one object")
+                        "advice goes to stderr so stdout is one object. Not with --quiet")
     r.add_argument("--quiet", action="store_true",
                    help="print the gate's id and nothing else on stdout, for "
-                        "`$(...)` capture; advice goes to stderr")
+                        "`$(...)` capture; advice goes to stderr. Not with --json")
     r.set_defaults(fn=cmd_raise)
 
     ls = sub.add_parser("list", help="list gates")
@@ -1752,6 +1902,11 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--kind", default="decay", choices=("decay", "delivery"))
     c.add_argument("--yes", action="store_true",
                    help="run the displayed command without confirming")
+    c.add_argument("--json", action="store_true",
+                   help="print the outcome as one JSON object (exit code, status, verdict, "
+                        "whether it was recorded); the preview and any prompt go to "
+                        "stderr, and --yes is still required unattended. The exit status "
+                        "is 0 whatever the check reported")
     c.set_defaults(fn=cmd_check)
 
     b = sub.add_parser("board", help="the one screen: what is waiting, how long, what worsens")
@@ -1760,6 +1915,10 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--all", action="store_true", help="show every gate, past the one-screen fold")
     b.add_argument("--yes", action="store_true",
                    help="with --check: run the listed commands without confirming")
+    b.add_argument("--json", action="store_true",
+                   help="print the board as one JSON object, every row in board order and "
+                        "nothing folded; with --check it includes each check's outcome, "
+                        "and the preview and any prompt go to stderr")
     b.set_defaults(fn=cmd_board)
 
     st = sub.add_parser("stats", help="the dated scorecard: is anyone actually using this")
@@ -1780,7 +1939,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     # The board is Janus's primary operator surface, so the cheapest invocation
     # reaches the same implementation as the explicit `janus board` command.
-    p.set_defaults(cmd="board", fn=cmd_board, check=False, all=False, yes=False)
+    p.set_defaults(cmd="board", fn=cmd_board, check=False, all=False, yes=False, json=False)
     return p
 
 
@@ -1818,6 +1977,59 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout, sys.stderr = streams
 
 
+# sysexits.h EX_TEMPFAIL: the ledger was busy, nothing was refused, and the same
+# command can be retried. Every refusal exits 2, so an agent can tell "try
+# again" from "do something different" without parsing a sentence.
+EX_TEMPFAIL = 75
+_SQLITE_BUSY, _SQLITE_LOCKED = 5, 6
+
+
+def _ledger_busy(exc: BaseException) -> sqlite3.OperationalError | None:
+    """The lock contention behind `exc`, if that is what it is.
+
+    Janus wraps some SQLite errors in a JanusError `from` the original (a raise
+    with a request ID, ledger setup), so the explicit cause chain is followed.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, sqlite3.OperationalError):
+            code = getattr(current, "sqlite_errorcode", None)
+            if code is not None and code & 0xFF in (_SQLITE_BUSY, _SQLITE_LOCKED):
+                return current
+            text = str(current)
+            if "locked" in text or "busy" in text:
+                return current
+        current = current.__cause__
+    return None
+
+
+def _before_retrying(args) -> str:
+    """What to do before retrying a write that did not complete."""
+    if args.cmd == "raise":
+        if args.request_id is not None:
+            return (f"Retry with the same --request-id {_shown(args.request_id)}: if this "
+                    "attempt was recorded after all, the retry returns that gate instead "
+                    "of raising a second one.")
+        return ("To make the retry safe to repeat, pass --request-id ID, the same ID on "
+                "every attempt: a retry then returns the gate already recorded under it "
+                "instead of raising a second one.")
+    gate_id = getattr(args, "gate_id", None)
+    if gate_id and args.cmd not in _READ_COMMANDS:
+        return f"Run `janus show {_shown(gate_id)}` before retrying a write."
+    return ""
+
+
+def _report_busy(args, busy: sqlite3.OperationalError) -> int:
+    detail = ascii(str(busy))[1:-1]
+    advice = _before_retrying(args)
+    print(f"janus: the ledger is busy ({detail}); another process holds its write lock. "
+          f"Retry when it finishes: exit {EX_TEMPFAIL} means try again, not refused."
+          + (f" {advice}" if advice else ""), file=sys.stderr)
+    return EX_TEMPFAIL
+
+
 def _run(args) -> int:
     try:
         _refuse_writes_inside_a_check(args)
@@ -1834,16 +2046,20 @@ def _run(args) -> int:
         conn = core.connect(args.db)
         return args.fn(args, conn)
     except JanusError as e:
+        busy = _ledger_busy(e)
+        if busy is not None:
+            return _report_busy(args, busy)
         print(f"janus: {e}", file=sys.stderr)
         return 2
     except sqlite3.Error as e:
         # A busy or damaged ledger is an answer, not a crash (review L4).
+        busy = _ledger_busy(e)
+        if busy is not None:
+            return _report_busy(args, busy)
         detail = ascii(str(e))[1:-1]
-        hint = ("; another process holds its write lock — retry when it finishes"
-                if isinstance(e, sqlite3.OperationalError)
-                and ("locked" in detail or "busy" in detail) else "")
-        print(f"janus: the ledger could not complete this command: {detail}{hint}. "
-              "Run `janus show` on the gate before retrying a write.", file=sys.stderr)
+        advice = _before_retrying(args) or "Run `janus doctor` to check the ledger."
+        print(f"janus: the ledger could not complete this command: {detail}. {advice}",
+              file=sys.stderr)
         return 2
     except BrokenPipeError:
         return 0
