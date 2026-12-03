@@ -1728,18 +1728,26 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
     return 1 if problems else 0
 
 
+_DB_HELP = ("ledger path (default: $JANUS_DB if set, else ~/.janus/janus.db); "
+            "accepted before or after the subcommand")
+_SEAT_HELP = ("declared seat, appended to your OS user (default: $JANUS_SEAT); a ruling "
+              "recorded under a seat is relayed by it. Accepted before or after the "
+              "subcommand")
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="janus",
         description="A local-first ledger of accountable decisions. "
                     "Janus records decision authority; it does not grant execution authority.")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    p.add_argument("--db", type=Path, help="ledger path (default ~/.janus/janus.db)")
-    p.add_argument("--seat", help="declared seat, appended to your OS user")
+    p.add_argument("--db", type=Path, help=_DB_HELP)
+    p.add_argument("--seat", help=_SEAT_HELP)
     sub = p.add_subparsers(dest="cmd")
 
     r = sub.add_parser("raise", help="raise a gate")
-    r.add_argument("question")
+    r.add_argument("question",
+                   help="one sentence a tired human can answer, at most 280 characters")
     r.add_argument("--kind", required=True, choices=core.KINDS, help=KIND_HELP)
     r.add_argument("--decay", required=True, help="what worsens while this waits")
     r.add_argument("--consumer", required=True, help="who acts on the answer, and how")
@@ -1950,10 +1958,37 @@ def build_parser() -> argparse.ArgumentParser:
     doc = sub.add_parser("doctor", help="ledger health, append-only proof, drift")
     doc.set_defaults(fn=cmd_doctor)
 
+    # --db and --seat also work after the subcommand, where an agent appending
+    # flags puts them. They land in their own names, so that _merge_global_flags
+    # can refuse two different values instead of silently preferring one: a
+    # seat is attribution.
+    for subparser in sub.choices.values():
+        subparser.add_argument("--db", type=Path, dest="db_after",
+                               default=argparse.SUPPRESS, help=_DB_HELP)
+        subparser.add_argument("--seat", dest="seat_after",
+                               default=argparse.SUPPRESS, help=_SEAT_HELP)
+
     # The board is Janus's primary operator surface, so the cheapest invocation
     # reaches the same implementation as the explicit `janus board` command.
     p.set_defaults(cmd="board", fn=cmd_board, check=False, all=False, yes=False, json=False)
     return p
+
+
+def _merge_global_flags(args) -> None:
+    """Fold --db and --seat given after the subcommand into the global ones."""
+    for name in ("db", "seat"):
+        after = getattr(args, f"{name}_after", None)
+        if after is None:
+            continue
+        delattr(args, f"{name}_after")
+        before = getattr(args, name, None)
+        if before is not None and before != after:
+            raise JanusError(
+                f"--{name} was given twice with different values, before and after the "
+                f"subcommand ({_shown(before)} and {_shown(after)}); give it once. "
+                "Nothing ran."
+            )
+        setattr(args, name, after)
 
 
 # Commands that only read the ledger. Inside a stored check (core.READ_ONLY_ENV)
@@ -2045,6 +2080,7 @@ def _report_busy(args, busy: sqlite3.OperationalError) -> int:
 
 def _run(args) -> int:
     try:
+        _merge_global_flags(args)
         _refuse_writes_inside_a_check(args)
         if args.cmd in ("export", "verify-export"):
             return args.fn(args)

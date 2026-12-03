@@ -7,6 +7,10 @@ Usability review 2026-12-03 (U9-U11):
 - U10: a duplicate `--option` id was refused as "gate options are append-only.
   Run `janus show` on the gate" with no gate in existence; the option format
   was undocumented; a horizon already past was accepted silently.
+- U11: `--db` and `--seat` were refused after the subcommand; `JANUS_DB`,
+  `JANUS_SEAT` and the 280-character question limit were in no help text; the
+  quickstart's `revise-check --command "..."` stored a check that could never
+  answer.
 """
 
 from __future__ import annotations
@@ -400,3 +404,67 @@ def test_a_future_horizon_draws_no_warning(tmp_path):
     result = _janus(tmp_path / "ledger.db", *RAISE, "--horizon", "2999-12-31", "--quiet")
     assert result.returncode == 0
     assert "horizon" not in result.stderr
+
+
+# ------------------------------------------------------------------- U11 ----
+def test_global_flags_are_accepted_after_the_subcommand(tmp_path):
+    db = tmp_path / "ledger.db"
+    raised = _janus(db, *RAISE, "--db", str(db), "--seat", "codex", "--quiet",
+                    global_db=False)
+    assert raised.returncode == 0, raised.stderr
+    gid = raised.stdout.strip()
+
+    shown = _janus(db, "show", gid, "--json", "--db", str(db), global_db=False)
+    assert json.loads(shown.stdout)["raised_by"].endswith("+codex")
+    # The same value in both places is one value.
+    again = _janus(db, "--seat", "codex", "show", gid, "--seat", "codex")
+    assert again.returncode == 0, again.stderr
+    board = _janus(db, "board", "--json", "--db", str(db), global_db=False)
+    assert json.loads(board.stdout)["gates"][0]["id"] == gid
+
+
+def test_a_seat_after_the_subcommand_overrides_janus_seat(tmp_path):
+    db = tmp_path / "ledger.db"
+    raised = _janus(db, *RAISE, "--seat", "claude-code", "--json", JANUS_SEAT="codex")
+    assert raised.returncode == 0, raised.stderr
+    assert json.loads(raised.stdout)["raised_by"].endswith("+claude-code")
+
+
+@pytest.mark.parametrize("before,after", [
+    (("--seat", "codex"), ("--seat", "claude-code")),
+    (("--db", "{other}"), ("--db", "{db}")),
+])
+def test_two_different_values_for_a_global_flag_are_refused(tmp_path, before, after):
+    db = tmp_path / "ledger.db"
+    values = {"db": str(db), "other": str(tmp_path / "other.db")}
+    before = tuple(part.format(**values) for part in before)
+    after = tuple(part.format(**values) for part in after)
+    result = subprocess.run(
+        [sys.executable, "-m", "janus.cli", *before, *RAISE, *after],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL, env=_env(tmp_path),
+    )
+    assert result.returncode == 2
+    assert f"{before[0]} was given twice with different values" in result.stderr
+    assert not (tmp_path / "other.db").exists()
+    assert not db.exists() or _gate_count(db) == 0
+
+
+def test_help_names_the_environment_and_the_question_limit(tmp_path):
+    db = tmp_path / "ledger.db"
+    top = " ".join(_janus(db, "--help").stdout.split())
+    assert "$JANUS_DB" in top and "$JANUS_SEAT" in top
+    raise_help = " ".join(_janus(db, "raise", "--help").stdout.split())
+    assert "at most 280 characters" in raise_help
+    assert "$JANUS_DB" in raise_help, "the flags are documented where they are accepted"
+
+
+def test_the_quickstart_revise_check_example_stores_a_check_that_can_answer(tmp_path):
+    """Pasted verbatim, the example must not store a check that is broken forever."""
+    readme = (ROOT / "README.md").read_text()
+    quickstart = readme.split("## Quickstart", 1)[1].split("```", 2)[1]
+    match = re.search(r'janus revise-check .*?--command "([^"]*)"', quickstart, re.DOTALL)
+    assert match, "the quickstart no longer shows revise-check"
+    command = match.group(1)
+    assert command.strip(" .") and "<" not in command, command
+    result = subprocess.run(["sh", "-c", command], cwd=tmp_path, capture_output=True)
+    assert result.returncode not in core.BROKEN_EXITS, result

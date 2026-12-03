@@ -20,7 +20,8 @@ verdict is implemented or activated yet.
 ```bash
 janus --seat <seat> raise "<one sentence a tired human can answer>" \
   --kind taste --decay "what worsens while this waits" \
-  --consumer "<seat>: what happens on approve, what happens on refuse"
+  --consumer "<seat>: what happens on approve, what happens on refuse" \
+  --bind-kind file --bind <path/to/the/artifact/under/decision>
 
 janus                      # the one screen: what is waiting, how long, what worsens
 janus board --all          # explicit board command; show rows below the first screen
@@ -33,7 +34,8 @@ janus export [<id>]        # stable, digest-verified evidence (never authority)
 janus export --request-id ID  # recover one gate from its saved raise request
 janus export --format v2   # opt in: type rulings relayed by a seat as relayed
 janus verify-export FILE   # verify an export offline; use - to read from stdin
-janus revise-check <id> --kind delivery --command "..." --reason "..."
+janus revise-check <id> --kind delivery --command "test -s build/contact-sheet.pdf" \
+  --reason "the old check looked for the draft, not the published sheet"
 janus context <id> --project janus --action-class merge --environment test \
   --fact tests_passed=yes --fact security_sensitive=no --evidence-ref ci:run-123
 janus decide <id> --approve --reason "..." --reason-code tests.pass \
@@ -290,14 +292,21 @@ option when there is one, and the recorded consumer. Delivery is unknown for
 these gates. Adding a delivery check removes the gate from this list even
 before its first observation. Append `--json` for the ordinary list records.
 
-Four fields are mandatory and the schema refuses a gate without them. Bind the
-bytes with `--bind-kind file|git|text --bind <locator>`; offer alternatives with
+Four fields are mandatory and the schema refuses a gate without them. The
+question is one sentence of at most 280 characters. Bind the bytes with
+`--bind-kind file|git|text --bind <locator>`; offer alternatives with
 repeatable `--option id[*]:label[:detail]`, marking your recommendation with a
 trailing `*` on the id. The label ends at the second colon and the detail is
 the rest, so text containing a colon belongs in the detail:
 `--option "wide*:Wide margin:keeps the 3:2 crop"`. Each id may appear once. A
 `--horizon` already in the past is recorded, with a warning on stderr.
-Full guidance lives in the fleet `janus` skill.
+`janus raise --help` lists every flag, and [ADR 0001](docs/adr/0001-the-gate-model.md)
+explains what each field is for.
+
+`--db` and `--seat` work before or after the subcommand; given in both places,
+they must agree. Without `--db`, Janus uses `$JANUS_DB` when it is set, else
+`~/.janus/janus.db`. Without `--seat`, it uses `$JANUS_SEAT` when it is set;
+with neither, a row is attributed to the OS user alone.
 
 ### Exit codes
 
