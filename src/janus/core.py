@@ -111,6 +111,21 @@ def os_identity() -> str:
         return f"uid{uid}"
 
 
+_EMPTY_SEAT = {
+    "--seat": (
+        "--seat is empty. Name the seat relaying this command (a lowercase "
+        "label: a-z0-9._-, max 32), or leave --seat out to use JANUS_SEAT or, "
+        "with neither, the OS user alone. An empty seat is refused because it "
+        "would record an agent's command as the OS user's own."
+    ),
+    "JANUS_SEAT": (
+        "JANUS_SEAT is set but empty. Set it to the seat's label (a-z0-9._-, "
+        "max 32), or unset it to write as the OS user alone. An empty seat is "
+        "refused because it would record an agent's command as the OS user's own."
+    ),
+}
+
+
 def seat_actor(declared: str | None = None) -> str:
     """Attribution is `<os_user>` or `<os_user>+<seat>` — never the seat alone.
 
@@ -122,11 +137,25 @@ def seat_actor(declared: str | None = None) -> str:
     under a seat was relayed by that seat (see `relaying_seat`): Janus cannot
     tell whether a human made it. M1 has no remote caller by design; if one
     ever exists it must not reach this function.
+
+    `declared` (the `--seat` flag) wins over `JANUS_SEAT`; with neither, the
+    actor is the OS user alone. An empty or blank seat is refused from either
+    source, never read as "no seat": `--seat ""` silently replaced a correct
+    `JANUS_SEAT=codex`, and the agent's ruling was recorded, exported and
+    counted as the OS user's own human ruling (usability review U1). A
+    wrapper passing `--seat "$SEAT"` or `JANUS_SEAT="$SEAT"` with SEAT unset
+    is the ordinary way to get there. To write as the OS user alone, leave
+    `--seat` out and unset `JANUS_SEAT`.
     """
     user = os_identity()
-    seat = declared if declared is not None else os.environ.get("JANUS_SEAT")
-    if not seat:
-        return user
+    if declared is not None:
+        source, seat = "--seat", declared
+    else:
+        source, seat = "JANUS_SEAT", os.environ.get("JANUS_SEAT")
+        if seat is None:
+            return user
+    if not seat.strip():
+        raise JanusError(_EMPTY_SEAT[source])
     seat = seat.strip().lower()
     if not _SEAT_RE.match(seat):
         raise JanusError(

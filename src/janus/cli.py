@@ -1576,7 +1576,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "Janus records decision authority; it does not grant execution authority.")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--db", type=Path, help="ledger path (default ~/.janus/janus.db)")
-    p.add_argument("--seat", help="declared seat, appended to your OS user")
+    p.add_argument("--seat", help="declared seat, appended to your OS user "
+                                  "(default: $JANUS_SEAT; an empty seat is refused)")
     sub = p.add_subparsers(dest="cmd")
 
     r = sub.add_parser("raise", help="raise a gate")
