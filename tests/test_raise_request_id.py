@@ -45,7 +45,11 @@ def test_lost_reply_then_another_seat_retries_a_closed_gate(tmp_path, capsys):
         before = list(conn.iterdump())
     rc, reply = _cli(db, capsys, "next", PACKET, "--json")
     assert rc == 0
-    assert json.loads(reply.out) == original
+    replied = json.loads(reply.out)
+    # `--json` prints the `show --json` shape: the record plus the binding re-check.
+    assert {key: replied[key] for key in original} == original
+    assert set(replied) - set(original) == {
+        "binding_status", "binding_live_sha256", "binding_basis", "binding_git"}
     assert original["raised_by"] == core.seat_actor("first")
     assert "request_id" not in original
     rc, reply = _cli(db, capsys, "next", PACKET)

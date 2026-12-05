@@ -238,6 +238,15 @@ and the loosest binding. (As built, any seat can also withdraw or expire a
 gate; each close records who made it, and Janus names that closer rather than
 assuming the raiser.)
 
+*Implementation note (2026-12-03):* the optional supersession binding is not
+implemented. `janus supersede` takes a required `--reason` and no binding
+option, and a supersession records only its reason, actor and time: the
+terminal row's `bound_sha256` is the ruling-time digest of the gate's own
+artifact and is never written for a supersession. Today the `reason` is where
+the overtaking merge commit or tag is named. Recording an overtaking artifact
+would change what that digest means, or add a column, and its export, so it is
+left for a separate decision.
+
 ### A consumer effect needs a delivery check, not a new state
 
 The corpus case is live and still unresolved as this is written. Gate #2 asked

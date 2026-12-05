@@ -226,9 +226,19 @@ by Janus and enforced by the consumer — never by Janus, which would put it in
 the permission path. `decide` reads the artifact once and records the digest it
 checked; bytes that change between that check and the write refuse the ruling
 rather than bind bytes nobody checked, and `--expect-sha256` ties the ruling to
-the digest the human reviewed. A git revision must resolve, through
+the digest the human reviewed (for a git binding, the reviewed commit id). Bytes
+that drifted since the gate was raised are refused unless `--expect-sha256`
+names them or `--accept-drift` explicitly accepts them. `--yes` no longer does:
+it means "skip the prompt" everywhere else, so a script passing it out of habit
+ruled on bytes nobody reviewed. A git revision must resolve, through
 `rev-parse --verify --end-of-options`, to a full commit id, so an option-like
-revision cannot bind the digest of git's echoed text.
+revision cannot bind the digest of git's echoed text. The revision name the
+raiser gave is kept only as an advisory `binding_ref` audit event, written by
+the raiser in the raise transaction; it is re-resolved through the same
+`--end-of-options` path, displayed escaped, and never used to identify the
+bound bytes. A branch that moved after binding is reported as moved, not as
+drift: the bound commit is unchanged, and the consumer must act on that commit,
+not on the branch name.
 
 **Unaccountable decision-making.** ADR 0006 permits a progression toward
 delegated machine verdicts, which creates the project's sharpest new threat: a
