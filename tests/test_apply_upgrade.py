@@ -1482,7 +1482,7 @@ def test_recovery_after_migration_restores_code_but_never_the_database(
                 "SELECT version FROM schema_migrations ORDER BY version"
             )
         ]
-    assert migrations_before_recovery[-1] == "0008_migration_history_append_only"
+    assert migrations_before_recovery[-1] == "0009_only_approvals_name_an_option"
 
     plan = apply_upgrade.inspect_recovery(
         install_root=case["install_root"],
@@ -1633,6 +1633,7 @@ def test_end_to_end_rollout_activates_exact_candidate_and_retains_rollback(
         "0006_raise_request_id",
         "0007_insert_conflicts_refused",
         "0008_migration_history_append_only",
+        "0009_only_approvals_name_an_option",
     ]
     assert Path(receipt["rollback"]["code_environment"]).is_dir()
     assert Path(receipt["rollback"]["database_backup"]).is_file()

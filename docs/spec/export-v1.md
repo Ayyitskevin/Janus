@@ -58,7 +58,10 @@ identity, and binding-evidence status) are normative in the reference
 `verify_export()` codec and described below. Options use contiguous zero-based
 positions, occur in position order, and have unique ids. A human ruling may
 only name an option offered by that gate; an approval must name one when
-options exist.
+options exist. Only an approval selects an option: since migration 0009 the
+ledger refuses an option on a refusal or a non-ruling closure. A refusal
+written earlier may still name one; it remains a valid record, and the
+verification receipt never reports it as selected.
 
 `terminal_event.binding_evidence` is one of:
 
@@ -93,6 +96,32 @@ Published primitive conformance vectors live at
 binding, ruling, options, revised checks, observations, provenance, and both
 digest levels lives at `tests/fixtures/export-v1.golden.json`. Consumers must
 pass both before claiming v1 compatibility.
+
+## Verification receipt
+
+`janus verify-export` (and `verify_export_receipt()`) prints a summary after a
+successful verification: `gate_id`, `record_count`, `document_sha256`, and,
+for an exact-gate export, a `decision` object. The receipt is not part of the
+export document and carries no digest of its own; it reports what the verified
+record says.
+
+- `question`, `state`, `consumer`: the record's values.
+- `selected_option`: `{id, label}` of the option an approval names, otherwise
+  `null`. A refused ruling's option is never reported here.
+- `binding_evidence`: the terminal event's binding-evidence status, or `null`
+  for an open gate.
+- `actor`: who wrote the terminal event, exactly as recorded, or `null` for an
+  open gate.
+- `relayed`: `true` when that actor names a relaying seat (any `+`, as
+  `<os_user>+<seat>`), `false` when it does not, and `null` for an open gate.
+  A v1 record types a relayed ruling `human_ruling`; a consumer reads `relayed`
+  rather than the type. For a non-ruling closure it says only that a seat
+  wrote the closure.
+
+A v2 receipt adds `terminal_event_type` ([export v2](export-v2.md)). With
+`--expect-bound-file-sha256`, the receipt adds `matched_bound_file_sha256`.
+Receipt fields are additive: `actor` and `relayed` were added in 2026-12
+without changing any export document.
 
 ## Failure semantics
 
