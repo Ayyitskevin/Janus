@@ -46,7 +46,9 @@ A gate is one decision that only a human can make. It carries:
 - `binding` — optional; `{artifact_kind, locator, sha256}`
 - `decay` — what worsens while it waits, with an optional re-runnable check
 - `consumer` — who acts on the answer, and what they do with each outcome
-- `horizon` — when the gate expires if unanswered
+- `horizon` — optional; the date the answer is needed by. Once it passes, the
+  board marks an open gate overdue. Nothing closes the gate: expiry is the
+  explicit `janus expire`
 - `options` — optional ordered alternatives; empty means approve/refuse
 - `state` — `open`, `approved`, `refused`, `expired`, `withdrawn`, `superseded`
 

@@ -100,7 +100,8 @@ def test_a_locked_ledger_is_an_answer_not_a_crash(tmp_path):
     finally:
         holder.execute("ROLLBACK")
         holder.close()
-    assert result.returncode == 2, result.stderr
+    # Busy is not refused: EX_TEMPFAIL tells an agent to retry (usability U9).
+    assert result.returncode == 75, result.stderr
     assert "Traceback" not in result.stderr
     assert "database is locked" in result.stderr
     assert "another process holds its write lock" in result.stderr

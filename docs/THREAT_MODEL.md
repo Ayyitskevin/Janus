@@ -127,8 +127,10 @@ as exit `124` rather than escaping as an exception, because an unrecorded check
 is indistinguishable from one never run. The same holds on every path once a
 check has started: output is captured as bytes and decoded with replacement, an
 interrupted check is recorded as exit `130`, and a timeout or interrupt kills
-the check's whole process group, not only its shell. Exits `124`, `126`, `127`
-and `130` read as "check broken", never as "not yet".
+the check's whole process group, not only its shell. Exits `124`, `126`, `127`,
+`128` and `130` read as "check broken", never as "not yet": `128` is git's exit
+when it dies before answering (a moved repository, an unknown revision), and a
+stored check is very often a git command.
 
 A check is executable text running as the operator, so it could call Janus.
 Checks run without `JANUS_SEAT` and with `JANUS_READ_ONLY=1`, under which the

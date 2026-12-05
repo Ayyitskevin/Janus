@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 import subprocess
+import sys
 from contextlib import closing
 from pathlib import Path
 
@@ -507,3 +508,26 @@ def test_non_ruling_closes_accept_a_hidden_yes(tmp_path, capsys, verb):
     with pytest.raises(SystemExit):
         cli.main([verb, "--help"])
     assert "--yes" not in capsys.readouterr().out
+
+
+def test_board_json_reports_the_binding_status_the_text_board_marks(tmp_path):
+    # Integration of U5 and U9: one re-check per gate feeds both board views.
+    db = tmp_path / "ledger.db"
+    artifact = tmp_path / "plan.txt"
+    artifact.write_text("v1\n")
+    env = {**os.environ, "HOME": str(tmp_path / "home")}
+    run = lambda *args: subprocess.run(  # noqa: E731
+        [sys.executable, "-m", "janus.cli", "--db", str(db), *args],
+        capture_output=True, text=True, env=env, check=False)
+    bound = run("raise", "Ship the plan?", "--kind", "authority", "--decay", "slips",
+                "--consumer", "agent: ships", "--bind-kind", "file", "--bind", str(artifact),
+                "--quiet").stdout.strip()
+    unbound = run("raise", "Pick a colour?", "--kind", "taste", "--decay", "waits",
+                  "--consumer", "agent: paints", "--quiet").stdout.strip()
+    artifact.write_text("v2\n")
+
+    board = json.loads(run("board", "--json").stdout)
+    status = {g["id"]: g.get("binding_status") for g in board["gates"]}
+    assert status == {bound: "drift", unbound: "unbound"}
+    text = run("board").stdout
+    assert "BINDING NOT HOLDING — 1" in text and bound in text
