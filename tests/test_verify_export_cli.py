@@ -73,6 +73,10 @@ def test_golden_point_receipt_and_independent_pins(verify):
             "consumer": "example: independently re-verify before acting",
             "selected_option": {"id": "ship", "label": "Ship"},
             "binding_evidence": "recorded",
+            # Added on purpose (usability review U3): who ruled, and whether a
+            # seat relayed it. The export document and its pin are unchanged.
+            "actor": "operator",
+            "relayed": False,
         },
     }
     for flags in ([], ["--expect-gate", GATE], ["--expect-document-sha256", PIN]):
@@ -84,6 +88,7 @@ def test_golden_point_receipt_and_independent_pins(verify):
     assert rc == 0 and output == (
         f"Verified selection: {GATE}\nRecords: 1\nDocument SHA-256: {PIN}\n"
         "Question: 'Ship the example candidate?'\nState: approved\n"
+        "Actor: 'operator'\nRelayed: no (no seat in the actor; the OS account's own ruling)\n"
         "Consumer: 'example: independently re-verify before acting'\n"
         "Selected option: 'ship' 'Ship'\nBinding evidence: recorded\n"
     )

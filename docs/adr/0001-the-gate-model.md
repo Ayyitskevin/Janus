@@ -59,12 +59,16 @@ schema refuses all three rather than accepting a degraded record.
 
 A ruling is `approved` or `refused`, carries a reason and the digest it was
 bound to at the moment of ruling, and is terminal. When the gate carries
-`options`, an `approved` ruling must also name exactly one option id.
+`options`, an `approved` ruling must also name exactly one option id. Only an
+approval names one: a refusal chooses nothing, and neither do the three
+outcomes below (enforced at write time since migration 0009).
 
-Three terminal outcomes are not rulings, because nobody ruled: `expired` (time
-ran out), `withdrawn` (the raiser retracted the question), and `superseded`
-(the world moved past it — see the resolved open questions below, where the
-corpus shows this is the most common outcome of all).
+Three terminal outcomes are not rulings, because nobody ruled: `expired` (the
+gate was closed unanswered, normally once its horizon passed), `withdrawn`
+(the question was taken back; any seat may withdraw, and who withdrew is
+recorded), and `superseded` (the world moved past it — see the resolved open
+questions below, where the corpus shows this is the most common outcome of
+all).
 
 The record is append-only. A reversal is a **new gate** that cites the prior
 gate, never an edit. This mirrors the correction discipline already used
@@ -230,7 +234,9 @@ path harder than the careless one gets the careless one.
 
 `superseded` is the only terminal state settable by someone who is neither the
 raiser nor the ruler, which is exactly why it carries the strictest attribution
-and the loosest binding.
+and the loosest binding. (As built, any seat can also withdraw or expire a
+gate; each close records who made it, and Janus names that closer rather than
+assuming the raiser.)
 
 ### A consumer effect needs a delivery check, not a new state
 

@@ -66,9 +66,12 @@ version: a v2 envelope must carry a `janus.gates.v2` document whose records
 are all `janus.gate.v2`, and the same holds for v1. Mixed versions, unknown
 versions, and semantics or vocabulary that differ from their version's are
 refused. A `--receipt-json` receipt pins the gate and the document digest, so
-it vouches for exactly one version's bytes. For a v2 export the verified
-receipt's `decision` adds `terminal_event_type`, and the human-readable
-receipt says when a ruling was relayed.
+it vouches for exactly one version's bytes. For either version the verified
+receipt's `decision` carries the terminal event's `actor` and `relayed`, true
+when that actor names a seat (`core.relaying_seat`), and both are null for an
+open gate (see [export v1](export-v1.md#verification-receipt)). For a v2
+export it also adds `terminal_event_type`. The human-readable receipt prints
+the actor and says when a ruling was relayed.
 
 ## Compatibility plan
 

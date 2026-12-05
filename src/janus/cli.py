@@ -246,6 +246,9 @@ def cmd_show(a, conn) -> int:
         print(f"            was measuring the wrong thing: {r['reason']}")
     if g["cites"]:
         print(f"  cites     {g['cites']}")
+    citing = _display(core.citing_gates(conn, raw["id"]))
+    if citing:
+        print("  cited by  " + ", ".join(f"{c['id']} ({c['state']})" for c in citing))
     if g["options"]:
         print("\n  options:")
         for o in g["options"]:
@@ -297,7 +300,20 @@ def cmd_show(a, conn) -> int:
                           "so Janus cannot tell approved delivery from unrelated drift.")
                 print("            The ruling remains evidence about its recorded bytes; "
                       "it does not follow the live artifact.")
-    if g["ruling"]:
+    if g["ruling"] and g["ruling"]["state"] not in core.RULED_STATES:
+        # Withdrawn, expired and superseded close a gate because nobody ruled.
+        # Printed under RULED they claimed a ruling, "ruled on bytes: NONE
+        # RECORDED" called a readable artifact unreadable, and the authority
+        # line asked for a digest no ruling recorded (usability review U6).
+        r = g["ruling"]
+        print(f"\n  CLOSED    {r['state']} by {r['ruled_by']} at {r['ruled_at']} (no ruling)")
+        print(f"            reason: {r['reason']}")
+        fact = _closure_fact(raw, raw["ruling"]["ruled_by"])
+        if fact:
+            print(f"            {fact}")
+        print("            Nobody ruled: nothing was decided here, and nothing here "
+              "can be cited as a decision.")
+    elif g["ruling"]:
         r = g["ruling"]
         print(f"\n  RULED     {r['state']} by {r['ruled_by']} at {r['ruled_at']}")
         if r["state"] in core.RULED_STATES and core.relaying_seat(r["ruled_by"]):
@@ -305,8 +321,13 @@ def cmd_show(a, conn) -> int:
                   "Janus cannot tell whether a human made this ruling, and it is "
                   "never counted as a human label")
         print(f"            reason: {r['reason']}")
-        if r["option_id"]:
+        # Only an approval chooses (ADR 0001). A refusal written before
+        # migration 0009 may name an option; it is shown, never as a choice.
+        if r["option_id"] and r["state"] == "approved":
             print(f"            chose:  {r['option_id']}")
+        elif r["option_id"]:
+            print(f"            names option {r['option_id']}, but a refusal chooses "
+                  "nothing: this is not a choice")
         if r["bound_sha256"] is None and g["binding_sha256"]:
             # A missing digest printed as no line at all, which reads exactly
             # like a gate that had no binding to begin with. Absent is not fine.
@@ -547,6 +568,20 @@ def _human_export_receipt(receipt: dict) -> str:
                          "tell whether a human made this ruling; not a human label)")
         elif event_type is not None:
             lines.append(f"Terminal event: {event_type}")
+        # Both versions: v1 carries a relaying seat only in the actor, and a
+        # consumer must not have to parse it out to know (usability review U3).
+        actor = decision.get("actor")
+        if actor is not None:
+            lines.append(f"Actor: {ascii(actor)}")
+            if decision["state"] not in core.RULED_STATES:
+                note = "a closure: nobody ruled"
+            elif decision["relayed"]:
+                note = "Janus cannot tell whether a human made this ruling; not a human label"
+            else:
+                note = "no seat in the actor; the OS account's own ruling"
+            relayed = (f"yes, by seat {ascii(core.relaying_seat(actor))}"
+                       if decision["relayed"] else "no")
+            lines.append(f"Relayed: {relayed} ({note})")
         lines.append(f"Consumer: {ascii(decision['consumer'])}")
         option = decision["selected_option"]
         if option is not None:
@@ -756,10 +791,13 @@ _CLOSING_NOTE = {
                 "re-verifies before acting.",
     "refused": "This records that a human ruled. It grants nothing: the consumer "
                "re-verifies before acting.",
-    "withdrawn": "NOBODY RULED — the raiser took the question back. Nothing was decided "
+    # Who withdrew and whether a horizon passed come from the record
+    # (`_closure_fact`), never from the verb: any seat can withdraw, and
+    # `expire` can run before the horizon (usability review U6).
+    "withdrawn": "NOBODY RULED — the question was taken back. Nothing was decided "
                  "here, so nothing here can be cited as a decision.",
-    "expired": "NOBODY RULED — time ran out. A closed gate is not an answer; if the "
-               "question still matters it has to be raised again.",
+    "expired": "NOBODY RULED — the gate closed unanswered. A closed gate is not an "
+               "answer; if the question still matters it has to be raised again.",
     "superseded": "NOBODY RULED — the world moved past the question. The reason records "
                   "WHAT overtook it, never that anything was decided.",
 }
@@ -773,10 +811,37 @@ def _relayed_note(actor: str) -> str:
     )
 
 
-def _closing_note(state: str, actor: str) -> str:
-    if state in core.RULED_STATES and core.relaying_seat(actor):
-        return _relayed_note(actor)
-    return _CLOSING_NOTE[state]
+def _closure_fact(gate: dict, actor: str) -> str | None:
+    """What the record says about a withdrawal or expiry beyond its verb.
+
+    `gate` and `actor` are the record itself, not a `_display` copy: actors
+    are compared as written, and every quoted value is escaped here. A
+    supersession's reason already says what overtook it.
+    """
+    state, at = gate["state"], gate["ruling"]["ruled_at"]
+    if state == "withdrawn":
+        if actor == gate["raised_by"]:
+            return "Withdrawn by its raiser."
+        return (f"Withdrawn by {_shown(actor)}, not by its raiser "
+                f"{_shown(gate['raised_by'])}.")
+    if state == "expired":
+        horizon = gate["horizon"]
+        if not horizon:
+            return "It had no horizon, so no deadline had passed when it closed."
+        # The board's overdue test: a horizon is the last day an answer is needed.
+        if str(horizon)[:10] < str(at)[:10]:
+            return f"Time ran out: its horizon {_shown(horizon)} had passed."
+        return (f"Closed before its horizon {_shown(horizon)} passed, so time had "
+                "not run out.")
+    return None
+
+
+def _closing_note(gate: dict, actor: str) -> str:
+    state = gate["state"]
+    if state in core.RULED_STATES:
+        return _relayed_note(actor) if core.relaying_seat(actor) else _CLOSING_NOTE[state]
+    fact = _closure_fact(gate, actor)
+    return f"{_CLOSING_NOTE[state]} {fact}" if fact else _CLOSING_NOTE[state]
 
 
 def _close(a, conn, state: str, reason: str) -> int:
@@ -838,12 +903,12 @@ def _close(a, conn, state: str, reason: str) -> int:
                         checked_sha256=checked)
     if getattr(a, "json", False):
         print(json.dumps(g, indent=2, default=str))
-        print("  " + _closing_note(g["state"], actor), file=sys.stderr)
+        print("  " + _closing_note(g, actor), file=sys.stderr)
         return 0
     print(f"{a.gate_id} is now {g['state']} (by {_shown(actor)})")
     if g["ruling"] and g["ruling"]["bound_sha256"]:
         print(f"  ruled on bytes @ {g['ruling']['bound_sha256'][:16]}")
-    print("  " + _closing_note(g["state"], actor))
+    print("  " + _closing_note(g, actor))
     if state in core.RULED_STATES and core.relaying_seat(actor):
         print("  relayed rulings are not labels; policy evaluation will not learn "
               "from this ruling")
@@ -853,19 +918,49 @@ def _close(a, conn, state: str, reason: str) -> int:
     return 0
 
 
+def _refuse_malformed_close(a, conn, state: str) -> None:
+    """Refuse a close Janus will not write, before any bound bytes are read.
+
+    `core.close_gate` refuses the same closes; asking first means a missing
+    reason or option is reported as itself, in terms of the flags, and not
+    after a drift warning about bytes that were never going to be ruled on.
+    """
+    g = core.get_gate(conn, a.gate_id)
+    if g is None:
+        raise JanusError(f"no such gate: {a.gate_id}")
+    option = getattr(a, "option", None)
+    if g["ruling"] is None and state == "refused" and option is not None:
+        raise JanusError(
+            "--option goes with --approve only: a refusal chooses nothing, so it "
+            "names no option. Refuse without --option, or approve the option you "
+            f"mean with --approve. Gate {a.gate_id} remains open."
+        )
+    if g["ruling"] is None and state == "approved" and g["options"] and option is None:
+        raise JanusError(
+            f"gate {a.gate_id} offers options, so --approve needs --option naming "
+            f"one of them: {core.option_choices(g)}. The gate remains open."
+        )
+    core.refuse_closure(g, state=state, reason=a.reason, option_id=option)
+
+
 def cmd_decide(a, conn) -> int:
-    return _close(a, conn, "approved" if a.approve else "refused", a.reason)
+    state = "approved" if a.approve else "refused"
+    _refuse_malformed_close(a, conn, state)
+    return _close(a, conn, state, a.reason)
 
 
 def cmd_withdraw(a, conn) -> int:
+    _refuse_malformed_close(a, conn, "withdrawn")
     return _close(a, conn, "withdrawn", a.reason)
 
 
 def cmd_expire(a, conn) -> int:
+    _refuse_malformed_close(a, conn, "expired")
     return _close(a, conn, "expired", a.reason)
 
 
 def cmd_supersede(a, conn) -> int:
+    _refuse_malformed_close(a, conn, "superseded")
     return _close(a, conn, "superseded", a.reason)
 
 
@@ -1345,9 +1440,24 @@ def cmd_stats(a, conn) -> int:
               "this measure is defined over")
 
     print(f"\nCLOSED      {_pct(d['closed'], d['raised'])}   ·   open {d['open']}")
+    # Only a ruling that passes core.is_human_label earns "a human actually
+    # ruled". A ruling relayed by a seat was annotated the same way, so a
+    # ledger whose only ruling was relayed read "100% ← a human actually
+    # ruled" (usability review U3). Both figures cover every gate.
+    human = {"approved": d["decision_learning"]["approvals"],
+             "refused": d["decision_learning"]["refusals"]}
     for state in core.TERMINAL_STATES:
         n = d["closed_by_state"].get(state, 0)
-        tail = "  ← a human actually ruled" if state in core.RULED_STATES and n else ""
+        tail = ""
+        if state in core.RULED_STATES and n:
+            relayed = n - human[state]
+            if not relayed:
+                tail = "  ← a human actually ruled"
+            elif not human[state]:
+                tail = "  ← relayed by a seat; not counted as a human ruling"
+            else:
+                tail = (f"  ← a human actually ruled {human[state]} · relayed by a "
+                        f"seat {relayed}")
         print(f"  {state:<24}{_pct(n, d['closed'])}{tail}")
 
     t = d["time_to_ruling_seconds"]
@@ -1576,7 +1686,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "Janus records decision authority; it does not grant execution authority.")
     p.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     p.add_argument("--db", type=Path, help="ledger path (default ~/.janus/janus.db)")
-    p.add_argument("--seat", help="declared seat, appended to your OS user")
+    p.add_argument("--seat", help="declared seat, appended to your OS user "
+                                  "(default: $JANUS_SEAT; an empty seat is refused)")
     sub = p.add_subparsers(dest="cmd")
 
     r = sub.add_parser("raise", help="raise a gate")
@@ -1735,8 +1846,10 @@ def build_parser() -> argparse.ArgumentParser:
     d.set_defaults(fn=cmd_decide)
 
     for name, fn, helptext in (
-        ("withdraw", cmd_withdraw, "the raiser retracts the question"),
-        ("expire", cmd_expire, "time ran out; nobody ruled"),
+        ("withdraw", cmd_withdraw, "take the question back; nobody ruled. Any seat may "
+                                   "withdraw, and who withdrew is recorded"),
+        ("expire", cmd_expire, "close it unanswered, usually once its horizon has "
+                               "passed; nobody ruled"),
         ("supersede", cmd_supersede, "the world moved past it"),
     ):
         s = sub.add_parser(name, help=helptext)

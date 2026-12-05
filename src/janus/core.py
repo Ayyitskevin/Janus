@@ -111,6 +111,21 @@ def os_identity() -> str:
         return f"uid{uid}"
 
 
+_EMPTY_SEAT = {
+    "--seat": (
+        "--seat is empty. Name the seat relaying this command (a lowercase "
+        "label: a-z0-9._-, max 32), or leave --seat out to use JANUS_SEAT or, "
+        "with neither, the OS user alone. An empty seat is refused because it "
+        "would record an agent's command as the OS user's own."
+    ),
+    "JANUS_SEAT": (
+        "JANUS_SEAT is set but empty. Set it to the seat's label (a-z0-9._-, "
+        "max 32), or unset it to write as the OS user alone. An empty seat is "
+        "refused because it would record an agent's command as the OS user's own."
+    ),
+}
+
+
 def seat_actor(declared: str | None = None) -> str:
     """Attribution is `<os_user>` or `<os_user>+<seat>` — never the seat alone.
 
@@ -122,11 +137,25 @@ def seat_actor(declared: str | None = None) -> str:
     under a seat was relayed by that seat (see `relaying_seat`): Janus cannot
     tell whether a human made it. M1 has no remote caller by design; if one
     ever exists it must not reach this function.
+
+    `declared` (the `--seat` flag) wins over `JANUS_SEAT`; with neither, the
+    actor is the OS user alone. An empty or blank seat is refused from either
+    source, never read as "no seat": `--seat ""` silently replaced a correct
+    `JANUS_SEAT=codex`, and the agent's ruling was recorded, exported and
+    counted as the OS user's own human ruling (usability review U1). A
+    wrapper passing `--seat "$SEAT"` or `JANUS_SEAT="$SEAT"` with SEAT unset
+    is the ordinary way to get there. To write as the OS user alone, leave
+    `--seat` out and unset `JANUS_SEAT`.
     """
     user = os_identity()
-    seat = declared if declared is not None else os.environ.get("JANUS_SEAT")
-    if not seat:
-        return user
+    if declared is not None:
+        source, seat = "--seat", declared
+    else:
+        source, seat = "JANUS_SEAT", os.environ.get("JANUS_SEAT")
+        if seat is None:
+            return user
+    if not seat.strip():
+        raise JanusError(_EMPTY_SEAT[source])
     seat = seat.strip().lower()
     if not _SEAT_RE.match(seat):
         raise JanusError(
@@ -1280,6 +1309,94 @@ def raise_gate(
     return gid
 
 
+def _inert(text) -> str:
+    """Ledger text as one inert line, escaped as the CLI's `_shown` does."""
+    return UNSAFE_LINE_TEXT.sub(lambda m: ascii(m.group())[1:-1], str(text))
+
+
+_CLOSURE_NOUN = {
+    "approved": "an approval",
+    "refused": "a refusal",
+    "withdrawn": "a withdrawal",
+    "expired": "an expiry",
+    "superseded": "a supersession",
+}
+_REASON_ASK = {
+    "approved": "say why it is approved, in words the consumer can act on",
+    "refused": "say why it is refused, so the raiser knows what would change the answer",
+    "withdrawn": "say why the question is being taken back",
+    "expired": "say why the gate is closing unanswered",
+    "superseded": "say what overtook the question",
+}
+
+
+def option_choices(gate: dict) -> str:
+    """The option ids a gate offers, for a refusal sentence: `'a' (recommended), 'b'`."""
+    return ", ".join(
+        f"{o['option_id']!r}" + (" (recommended)" if o["recommended"] else "")
+        for o in gate["options"]
+    )
+
+
+def refuse_closure(gate: dict, *, state: str, reason, option_id: str | None) -> None:
+    """Refuse, with a sentence, a terminal event Janus will not write.
+
+    `close_gate` calls this before writing, and the CLI before it reads any
+    bound bytes. The schema and triggers refuse the same rows from every other
+    writer; their raw text reached the operator as "janus: janus refused this
+    ruling: CHECK constraint failed: length(trim(reason)) >= 1", called a
+    withdrawal a ruling, and never listed the options a gate offers
+    (usability review U10).
+
+    Only an approval names an option (ADR 0001): a refusal chooses nothing, and
+    a withdrawal, expiry or supersession is not a ruling at all. A refused
+    ruling that named one printed `chose:` and reached the verifier's receipt
+    as the selected option (usability review U2); migration 0009 refuses it
+    for every writer.
+    """
+    gate_id = gate["id"]
+    closed = gate["ruling"]
+    if closed is not None:
+        by = f"{_inert(closed['ruled_at'])} by {_inert(closed['ruled_by'])}"
+        if closed["state"] in RULED_STATES:
+            when, next_step = f"ruled {by}", "a reversal is a NEW gate that cites this one."
+        else:
+            when = f"closed {by}; nobody ruled"
+            next_step = "if the question still matters, raise a NEW gate that cites this one."
+        raise JanusError(
+            f"gate {gate_id} is already {_inert(closed['state'])} ({when}). A gate is "
+            f"open or closed and never both — {next_step}"
+        )
+    noun = _CLOSURE_NOUN[state]
+    if not isinstance(reason, str) or not reason.strip():
+        raise JanusError(
+            f"{noun} needs a reason: {_REASON_ASK[state]}. Gate {gate_id} remains open."
+        )
+    offered = [o["option_id"] for o in gate["options"]]
+    if option_id is not None and state != "approved":
+        why = ("a refusal chooses nothing; only an approval names an option"
+               if state == "refused" else "nobody ruled, so nothing was chosen")
+        raise JanusError(
+            f"{noun} names no option, but option {option_id!r} was given: {why}. "
+            f"Gate {gate_id} remains open."
+        )
+    if state == "approved" and option_id is None and offered:
+        raise JanusError(
+            f"gate {gate_id} offers options, so an approval must name one of them: "
+            f"{option_choices(gate)}. The gate remains open."
+        )
+    if state == "approved" and option_id is not None and option_id not in offered:
+        if not offered:
+            raise JanusError(
+                f"gate {gate_id} offers no options, so an approval names none "
+                f"(option {option_id!r} was given). The gate remains open."
+            )
+        raise JanusError(
+            f"gate {gate_id} does not offer option {option_id!r}; name one of "
+            f"{option_choices(gate)}. The gate remains open."
+        )
+
+
 def close_gate(
     conn: sqlite3.Connection, gate_id: str, *, state: str, reason: str, actor: str,
     option_id: str | None = None, rebind: bool = True,
@@ -1307,13 +1424,7 @@ def close_gate(
             )
         if not _SHA256_HEX.fullmatch(checked_sha256):
             raise JanusError("checked_sha256 must be a full lowercase SHA-256 hex digest")
-    if gate["ruling"] is not None:
-        r = gate["ruling"]
-        raise JanusError(
-            f"gate {gate_id} is already {r['state']} (ruled {r['ruled_at']} by "
-            f"{r['ruled_by']}). A gate is open or closed and never both — a "
-            "reversal is a NEW gate that cites this one."
-        )
+    refuse_closure(gate, state=state, reason=reason, option_id=option_id)
     refuse_control_text("reason", reason, multiline=True)
     feedback = _feedback_values(reason_codes, counterfactual)
     if feedback is not None and state not in RULED_STATES:
@@ -1388,7 +1499,12 @@ def close_gate(
             )
     except sqlite3.IntegrityError as e:
         conn.rollback()
-        raise JanusError(f"janus refused this ruling: {e}") from e
+        # Trigger text already starts "janus: ", and the CLI prefixes its own.
+        detail = _inert(str(e).removeprefix("janus: "))
+        noun = "ruling" if state in RULED_STATES else "closure"
+        raise JanusError(
+            f"the ledger refused this {noun}, and nothing was recorded: {detail}"
+        ) from e
     conn.commit()
     return get_gate(conn, gate_id)
 
@@ -1408,6 +1524,11 @@ def get_gate(conn: sqlite3.Connection, gate_id: str) -> dict | None:
     gate = dict(row)
     r = conn.execute("SELECT * FROM rulings WHERE gate_id = ?", (gate_id,)).fetchone()
     gate["ruling"] = dict(r) if r else None
+    if r:
+        # The terminal row is named `ruling` and its actor `ruled_by` for every
+        # terminal state; only approved and refused are rulings (ADR 0001).
+        # Added beside the existing keys so a JSON reader need not know that.
+        gate["ruling"]["is_ruling"] = r["state"] in RULED_STATES
     gate["state"] = r["state"] if r else "open"
     gate["options"] = [dict(o) for o in conn.execute(
         "SELECT * FROM gate_options WHERE gate_id = ? ORDER BY position", (gate_id,))]
@@ -1472,6 +1593,19 @@ def get_gate(conn: sqlite3.Connection, gate_id: str) -> dict | None:
     gate["effective_delivery_check"] = effective_check(
         conn, gate_id, "delivery", gate["delivery_check"])
     return gate
+
+
+def citing_gates(conn: sqlite3.Connection, gate_id: str) -> list[dict]:
+    """The gates that cite this one, oldest first, each with its current state.
+
+    A gate records only what IT cites, so a superseded gate had no pointer to
+    the gate that replaced it (usability review U11). Display only: nothing
+    here changes what either gate records.
+    """
+    return [dict(row) for row in conn.execute(
+        "SELECT g.id, COALESCE(r.state, 'open') AS state FROM gates g"
+        " LEFT JOIN rulings r ON r.gate_id = g.id"
+        " WHERE g.cites = ? ORDER BY g.raised_at, g.id", (gate_id,))]
 
 
 def latest_observation(conn: sqlite3.Connection, gate_id: str, kind: str) -> dict | None:
