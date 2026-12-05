@@ -374,14 +374,19 @@ def test_a_non_ruling_closure_cannot_smuggle_an_option_into_export(tmp_path: Pat
         conn,
         options=[{"id": "a", "label": "A", "recommended": True}],
     )
-    core.close_gate(
-        conn,
-        gate_id,
-        state="superseded",
-        reason="world moved",
-        actor="tester",
-        option_id="a",
+    # Core and migration 0009 now refuse to write this row; one written by a
+    # writer from before 0009 is still refused at export.
+    with pytest.raises(JanusError, match="nobody ruled, so nothing was chosen"):
+        core.close_gate(conn, gate_id, state="superseded", reason="world moved",
+                        actor="tester", option_id="a")
+    conn.execute("DROP TRIGGER ruling_option_only_on_approval")
+    conn.execute(
+        "INSERT INTO rulings "
+        "(gate_id, state, ruled_at, ruled_by, reason, option_id, bound_sha256) "
+        "VALUES (?, 'superseded', ?, 'tester', 'world moved', 'a', NULL)",
+        (gate_id, core.now()),
     )
+    conn.commit()
     conn.close()
     with pytest.raises(JanusError, match="non-ruling closure .* names option"):
         stable_export.export_gates(db)

@@ -19,7 +19,7 @@ import sqlite3
 import stat
 import subprocess
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -84,6 +84,15 @@ class JanusError(RuntimeError):
     """A refusal the operator should read, not a stack trace."""
 
 
+class GitUnavailableError(JanusError):
+    """git itself could not be run: missing, not executable, or not answering.
+
+    Kept apart from a revision that does not resolve. When git cannot run, the
+    bound commit may be perfectly intact, so a reader must be told that git is
+    the problem, never to restore the artifact or that it "cannot bind".
+    """
+
+
 class StorageBoundaryError(JanusError):
     """A storage refusal, with the unadorned finding retained for diagnostics."""
 
@@ -111,6 +120,21 @@ def os_identity() -> str:
         return f"uid{uid}"
 
 
+_EMPTY_SEAT = {
+    "--seat": (
+        "--seat is empty. Name the seat relaying this command (a lowercase "
+        "label: a-z0-9._-, max 32), or leave --seat out to use JANUS_SEAT or, "
+        "with neither, the OS user alone. An empty seat is refused because it "
+        "would record an agent's command as the OS user's own."
+    ),
+    "JANUS_SEAT": (
+        "JANUS_SEAT is set but empty. Set it to the seat's label (a-z0-9._-, "
+        "max 32), or unset it to write as the OS user alone. An empty seat is "
+        "refused because it would record an agent's command as the OS user's own."
+    ),
+}
+
+
 def seat_actor(declared: str | None = None) -> str:
     """Attribution is `<os_user>` or `<os_user>+<seat>` — never the seat alone.
 
@@ -122,11 +146,25 @@ def seat_actor(declared: str | None = None) -> str:
     under a seat was relayed by that seat (see `relaying_seat`): Janus cannot
     tell whether a human made it. M1 has no remote caller by design; if one
     ever exists it must not reach this function.
+
+    `declared` (the `--seat` flag) wins over `JANUS_SEAT`; with neither, the
+    actor is the OS user alone. An empty or blank seat is refused from either
+    source, never read as "no seat": `--seat ""` silently replaced a correct
+    `JANUS_SEAT=codex`, and the agent's ruling was recorded, exported and
+    counted as the OS user's own human ruling (usability review U1). A
+    wrapper passing `--seat "$SEAT"` or `JANUS_SEAT="$SEAT"` with SEAT unset
+    is the ordinary way to get there. To write as the OS user alone, leave
+    `--seat` out and unset `JANUS_SEAT`.
     """
     user = os_identity()
-    seat = declared if declared is not None else os.environ.get("JANUS_SEAT")
-    if not seat:
-        return user
+    if declared is not None:
+        source, seat = "--seat", declared
+    else:
+        source, seat = "JANUS_SEAT", os.environ.get("JANUS_SEAT")
+        if seat is None:
+            return user
+    if not seat.strip():
+        raise JanusError(_EMPTY_SEAT[source])
     seat = seat.strip().lower()
     if not _SEAT_RE.match(seat):
         raise JanusError(
@@ -170,12 +208,20 @@ class Binding:
     kind: str
     locator: str
     sha256: str
+    # The revision text a git binding was asked for ("feature/x"), so a reader
+    # can later see where that name points now. It is never part of the
+    # locator, which stays `<repo>@<full commit id>` because exports and
+    # verifiers read it, and it never takes part in comparing bindings.
+    requested_rev: str | None = field(default=None, compare=False)
 
 
 def digest_file(path: str | Path) -> str:
+    # The messages here and in `git_commit_sha` describe the read, not its
+    # purpose: the same read serves raise ("cannot bind"), `show` and `decide`
+    # ("CANNOT VERIFY"), so `resolve_binding` adds its own prefix.
     p = Path(path).expanduser()
     if not p.is_file():
-        raise JanusError(f"cannot bind: {p} is not a readable file")
+        raise JanusError(f"{p} is not a readable file")
     h = hashlib.sha256()
     try:
         with p.open("rb") as fh:
@@ -183,12 +229,13 @@ def digest_file(path: str | Path) -> str:
                 h.update(chunk)
     except OSError as e:
         detail = e.strerror or type(e).__name__
-        raise JanusError(f"cannot bind: {p} is not readable ({detail})") from e
+        raise JanusError(f"{p} is not readable ({detail})") from e
     return h.hexdigest()
 
 
 _GIT_OBJECT_ID = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_HEX_PREFIX = re.compile(r"[0-9a-fA-F]{4,64}")
 
 
 def git_commit_sha(repo: str | Path, rev: str) -> str:
@@ -210,16 +257,24 @@ def git_commit_sha(repo: str | Path, rev: str) -> str:
             timeout=30,
         )
     except subprocess.TimeoutExpired as e:
-        raise JanusError(f"cannot bind: git did not answer within 30s in {repo}") from e
+        raise GitUnavailableError(f"git did not answer within 30s in {repo}") from e
     except OSError as e:
         # A missing git reached the caller as a FileNotFoundError traceback
         # (independent review L4); `show` must read CANNOT VERIFY instead.
         detail = e.strerror or type(e).__name__
-        raise JanusError(f"cannot bind: could not run git ({detail})") from e
+        raise GitUnavailableError(f"could not run git ({detail})") from e
     sha = p.stdout.strip()
     if p.returncode != 0 or not _GIT_OBJECT_ID.fullmatch(sha):
-        raise JanusError(f"cannot bind: git could not resolve {rev!r} to a commit in {repo}")
+        raise JanusError(f"git could not resolve {rev!r} to a commit in {repo}")
     return sha
+
+
+def git_locator(locator: str) -> tuple[str, str]:
+    """Split a stored git locator into its repository and revision."""
+    repo, at, rev = locator.rpartition("@")
+    if not at or not repo or not rev:
+        raise JanusError(f"git binding locator {locator!r} is not '<repo>@<rev>'")
+    return repo, rev
 
 
 def digest_git_object(repo: str | Path, rev: str) -> str:
@@ -248,11 +303,14 @@ def resolve_binding(kind: str | None, locator: str | None) -> Binding | None:
         # re-checked by someone else later, so it must not depend on where the
         # raiser happened to be standing.
         return Binding(kind, str(Path(locator).expanduser().resolve()),
-                       digest_file(locator))
+                       _bind_read(digest_file, locator))
     if kind == "git":
         if "@" not in locator:
             raise JanusError("git binding locator must be '<repo>@<rev>'")
         repo, rev = locator.rsplit("@", 1)
+        # The revision text is now kept (as `requested_rev`), so it is ledger
+        # text a human reads, refused like every other field.
+        refuse_control_text("git revision", rev)
         # Resolved at raise time in BOTH dimensions, and for two different
         # reasons. The repo path is made absolute for the same reason the file
         # branch above is. The revision is pinned to a concrete commit because
@@ -263,12 +321,27 @@ def resolve_binding(kind: str | None, locator: str | None) -> Binding | None:
         # commits teaches the reader to ignore drift, which is worse than no
         # drift check. Found by adoption: gate g55daf244a78 bound "<repo>@HEAD"
         # and went void one unrelated commit later.
+        #
+        # The name itself is still worth keeping, beside the binding rather
+        # than in it: "feature/x moved since you bound it" is the first thing a
+        # consumer acting on a branch needs to hear (usability review U4).
         repo_abs = Path(repo).expanduser().resolve()
-        sha = git_commit_sha(repo_abs, rev)
-        return Binding(kind, f"{repo_abs}@{sha}", hashlib.sha256(sha.encode()).hexdigest())
+        sha = _bind_read(git_commit_sha, repo_abs, rev)
+        names_commit = _HEX_PREFIX.fullmatch(rev) and sha.startswith(rev.lower())
+        return Binding(kind, f"{repo_abs}@{sha}", hashlib.sha256(sha.encode()).hexdigest(),
+                       requested_rev=None if names_commit else rev)
     if kind == "text":
         return Binding(kind, "inline", hashlib.sha256(locator.encode()).hexdigest())
     raise JanusError(f"unknown binding kind {kind!r} (file | git | text)")
+
+
+def _bind_read(read, *args) -> str:
+    """Run a raise-time read, saying that the failure stops the binding."""
+    try:
+        return read(*args)
+    except JanusError as e:
+        # Same class, so a caller can still tell "git could not run" apart.
+        raise type(e)(f"cannot bind: {e}") from e
 
 
 def verify_binding(kind: str, locator: str, expected: str) -> tuple[bool | None, str]:
@@ -278,15 +351,71 @@ def verify_binding(kind: str, locator: str, expected: str) -> tuple[bool | None,
     prints this verbatim; Janus states the drift and stops there, because
     enforcing it would put Janus in the permission path.
     """
+    matches, sentence, _live = _verify_binding(kind, locator, expected)
+    return matches, sentence
+
+
+def _verify_binding(
+    kind: str, locator: str, expected: str
+) -> tuple[bool | None, str, str | None]:
+    """`verify_binding`, plus the live digest when Janus could read one."""
     if kind == "text":
-        return None, "inline text binding — nothing live to re-check"
+        return None, "inline text binding — nothing live to re-check", None
     if kind not in {"file", "git"}:
-        return None, f"unknown binding kind {kind!r}"
+        return None, f"unknown binding kind {kind!r}", None
     try:
-        actual = live_digest(kind, locator, expected)
+        if kind == "git":
+            commit = git_commit_sha(*git_locator(locator))
+            actual = hashlib.sha256(commit.encode()).hexdigest()
+        else:
+            commit, actual = None, live_digest(kind, locator, expected)
     except JanusError as e:
-        return None, f"CANNOT VERIFY — {e}"
-    return compare_binding(expected, actual)
+        return None, f"CANNOT VERIFY — {e}", None
+    if commit is not None and actual == expected:
+        # A commit id names immutable bytes, so "the bound bytes are the live
+        # bytes" was true and useless: the branch the consumer will act on can
+        # have moved on while the bound commit still exists (review U4).
+        return True, git_match_sentence(commit), actual
+    matches, sentence = compare_binding(expected, actual)
+    return matches, sentence, actual
+
+
+def git_match_sentence(commit: str) -> str:
+    return (
+        f"bound commit {commit[:12]} is unchanged — the consumer must act on "
+        "exactly that commit, not on a branch name"
+    )
+
+
+BINDING_STATUSES = ("match", "drift", "cannot_verify", "unbound")
+
+
+@dataclass(frozen=True)
+class BindingCheck:
+    """One re-check of a gate's binding, in the words and the data `show` uses.
+
+    `status` is one of BINDING_STATUSES. `basis` names the recorded digest the
+    live one was compared with: the raise-time one, or the ruling-time one once
+    a ruling recorded bytes. `live_sha256` is None when nothing could be read,
+    and always for inline text, which has nothing live to re-read.
+    """
+
+    status: str
+    basis: str | None
+    expected_sha256: str | None
+    live_sha256: str | None
+    sentence: str
+
+
+def check_binding(gate: dict) -> BindingCheck:
+    if not gate.get("binding_sha256"):
+        return BindingCheck("unbound", None, None, None,
+                            "no binding — a ruling on this gate binds no bytes")
+    expected, basis = binding_basis(gate)
+    matches, sentence, live = _verify_binding(
+        gate["binding_kind"], gate["binding_locator"], expected)
+    status = {True: "match", False: "drift", None: "cannot_verify"}[matches]
+    return BindingCheck(status, basis, expected, live, sentence)
 
 
 BINDING_DRIFT = (
@@ -313,11 +442,94 @@ def live_digest(kind: str, locator: str, stored: str) -> str:
     if kind == "file":
         return digest_file(locator)
     if kind == "git":
-        repo, rev = locator.rsplit("@", 1)
-        return digest_git_object(repo, rev)
+        return digest_git_object(*git_locator(locator))
     if kind == "text":
         return stored
     raise JanusError(f"unknown binding kind {kind!r}")
+
+
+# The revision a git binding was asked for travels beside the binding, as a
+# typed audit event written in the raise transaction. The locator keeps its
+# `<repo>@<full commit id>` shape, which exports and verifiers read, so no
+# column, migration or export shape changes, and an older ledger simply has no
+# such event. Export v1 already carries every gate's audit events as data.
+BINDING_REF_VERB = "binding_ref"
+BINDING_REF_SCHEMA = "janus.binding-ref.v1"
+
+
+def _binding_ref_detail(binding: Binding) -> str:
+    _repo, commit = git_locator(binding.locator)
+    return json.dumps(
+        {"schema": BINDING_REF_SCHEMA, "requested": binding.requested_rev, "commit": commit},
+        sort_keys=True, separators=(",", ":"),
+    )
+
+
+def requested_git_ref(conn: sqlite3.Connection, gate: dict) -> str | None:
+    """The revision text the raiser bound a git gate with, if Janus recorded it.
+
+    Advisory only: it explains where the bound commit came from and is never
+    used to find the bound bytes. An event that does not describe this gate's
+    own binding, as recorded by its raiser, is ignored rather than shown.
+    """
+    if gate.get("binding_kind") != "git" or not gate.get("binding_locator"):
+        return None
+    row = conn.execute(
+        "SELECT actor, detail FROM audit_events WHERE gate_id = ? AND verb = ?"
+        " ORDER BY id LIMIT 1", (gate["id"], BINDING_REF_VERB)).fetchone()
+    if row is None:
+        return None
+    try:
+        payload = json.loads(row["detail"])
+        _repo, commit = git_locator(gate["binding_locator"])
+    except (TypeError, ValueError, JanusError):
+        return None
+    if (
+        not isinstance(payload, dict)
+        or set(payload) != {"schema", "requested", "commit"}
+        or payload["schema"] != BINDING_REF_SCHEMA
+        or payload["commit"] != commit
+        or not isinstance(payload["requested"], str)
+        or not payload["requested"]
+        or row["actor"] != gate["raised_by"]
+    ):
+        return None
+    return payload["requested"]
+
+
+def git_binding_detail(conn: sqlite3.Connection, gate: dict) -> dict | None:
+    """For a git binding: the bound commit, the name it was asked for, and
+    where that name points now.
+
+    `requested_ref_state` is `unchanged` (the name still points at the bound
+    commit), `moved`, `gone` (it no longer resolves), `unknown` (git could not
+    run), or None when no name was recorded. The name is re-resolved only
+    through `git_commit_sha`, whose `--verify --end-of-options` keeps a stored
+    name from ever being read as an option.
+    """
+    if gate.get("binding_kind") != "git" or not gate.get("binding_locator"):
+        return None
+    try:
+        repo, rev = git_locator(gate["binding_locator"])
+    except JanusError:
+        return None
+    commit = rev if _GIT_OBJECT_ID.fullmatch(rev) else None
+    ref = requested_git_ref(conn, gate)
+    now, state = None, None
+    if ref is not None:
+        try:
+            now = git_commit_sha(repo, ref)
+            state = "unchanged" if now == commit else "moved"
+        except GitUnavailableError:
+            state = "unknown"
+        except JanusError:
+            state = "gone"
+    return {
+        "commit": commit,
+        "requested_ref": ref,
+        "requested_ref_now": now,
+        "requested_ref_state": state,
+    }
 
 
 def binding_basis(gate: dict) -> tuple[str | None, str]:
@@ -1278,6 +1490,8 @@ def raise_gate(
                 " recommended) VALUES (?,?,?,?,?,?)", (gid, *option),
             ).close()
         audit(conn, actor, "raise", gid, question[:120])
+        if binding is not None and binding.kind == "git" and binding.requested_rev:
+            audit(conn, actor, BINDING_REF_VERB, gid, _binding_ref_detail(binding))
         conn.execute("COMMIT")
     except BaseException as exc:
         if conn.in_transaction:
@@ -1287,6 +1501,94 @@ def raise_gate(
             raise JanusError(f"cannot raise gate: {exc}") from exc
         raise
     return gid
+
+
+def _inert(text) -> str:
+    """Ledger text as one inert line, escaped as the CLI's `_shown` does."""
+    return UNSAFE_LINE_TEXT.sub(lambda m: ascii(m.group())[1:-1], str(text))
+
+
+_CLOSURE_NOUN = {
+    "approved": "an approval",
+    "refused": "a refusal",
+    "withdrawn": "a withdrawal",
+    "expired": "an expiry",
+    "superseded": "a supersession",
+}
+_REASON_ASK = {
+    "approved": "say why it is approved, in words the consumer can act on",
+    "refused": "say why it is refused, so the raiser knows what would change the answer",
+    "withdrawn": "say why the question is being taken back",
+    "expired": "say why the gate is closing unanswered",
+    "superseded": "say what overtook the question",
+}
+
+
+def option_choices(gate: dict) -> str:
+    """The option ids a gate offers, for a refusal sentence: `'a' (recommended), 'b'`."""
+    return ", ".join(
+        f"{o['option_id']!r}" + (" (recommended)" if o["recommended"] else "")
+        for o in gate["options"]
+    )
+
+
+def refuse_closure(gate: dict, *, state: str, reason, option_id: str | None) -> None:
+    """Refuse, with a sentence, a terminal event Janus will not write.
+
+    `close_gate` calls this before writing, and the CLI before it reads any
+    bound bytes. The schema and triggers refuse the same rows from every other
+    writer; their raw text reached the operator as "janus: janus refused this
+    ruling: CHECK constraint failed: length(trim(reason)) >= 1", called a
+    withdrawal a ruling, and never listed the options a gate offers
+    (usability review U10).
+
+    Only an approval names an option (ADR 0001): a refusal chooses nothing, and
+    a withdrawal, expiry or supersession is not a ruling at all. A refused
+    ruling that named one printed `chose:` and reached the verifier's receipt
+    as the selected option (usability review U2); migration 0009 refuses it
+    for every writer.
+    """
+    gate_id = gate["id"]
+    closed = gate["ruling"]
+    if closed is not None:
+        by = f"{_inert(closed['ruled_at'])} by {_inert(closed['ruled_by'])}"
+        if closed["state"] in RULED_STATES:
+            when, next_step = f"ruled {by}", "a reversal is a NEW gate that cites this one."
+        else:
+            when = f"closed {by}; nobody ruled"
+            next_step = "if the question still matters, raise a NEW gate that cites this one."
+        raise JanusError(
+            f"gate {gate_id} is already {_inert(closed['state'])} ({when}). A gate is "
+            f"open or closed and never both — {next_step}"
+        )
+    noun = _CLOSURE_NOUN[state]
+    if not isinstance(reason, str) or not reason.strip():
+        raise JanusError(
+            f"{noun} needs a reason: {_REASON_ASK[state]}. Gate {gate_id} remains open."
+        )
+    offered = [o["option_id"] for o in gate["options"]]
+    if option_id is not None and state != "approved":
+        why = ("a refusal chooses nothing; only an approval names an option"
+               if state == "refused" else "nobody ruled, so nothing was chosen")
+        raise JanusError(
+            f"{noun} names no option, but option {option_id!r} was given: {why}. "
+            f"Gate {gate_id} remains open."
+        )
+    if state == "approved" and option_id is None and offered:
+        raise JanusError(
+            f"gate {gate_id} offers options, so an approval must name one of them: "
+            f"{option_choices(gate)}. The gate remains open."
+        )
+    if state == "approved" and option_id is not None and option_id not in offered:
+        if not offered:
+            raise JanusError(
+                f"gate {gate_id} offers no options, so an approval names none "
+                f"(option {option_id!r} was given). The gate remains open."
+            )
+        raise JanusError(
+            f"gate {gate_id} does not offer option {option_id!r}; name one of "
+            f"{option_choices(gate)}. The gate remains open."
+        )
 
 
 def close_gate(
@@ -1316,13 +1618,7 @@ def close_gate(
             )
         if not _SHA256_HEX.fullmatch(checked_sha256):
             raise JanusError("checked_sha256 must be a full lowercase SHA-256 hex digest")
-    if gate["ruling"] is not None:
-        r = gate["ruling"]
-        raise JanusError(
-            f"gate {gate_id} is already {r['state']} (ruled {r['ruled_at']} by "
-            f"{r['ruled_by']}). A gate is open or closed and never both — a "
-            "reversal is a NEW gate that cites this one."
-        )
+    refuse_closure(gate, state=state, reason=reason, option_id=option_id)
     refuse_control_text("reason", reason, multiline=True)
     feedback = _feedback_values(reason_codes, counterfactual)
     if feedback is not None and state not in RULED_STATES:
@@ -1344,9 +1640,13 @@ def close_gate(
     # the comparison let a ruling bind bytes the drift check never saw: a file
     # swapped between the two reads was approved with no warning (independent
     # review H3, docs/evals/2026-12-02-independent-review.md).
-    bound = digest_of_live(gate) if (
-        rebind and state in RULED_STATES and gate["binding_sha256"]
-    ) else None
+    bound, unread = None, None
+    if rebind and state in RULED_STATES and gate["binding_sha256"]:
+        try:
+            bound = live_digest(gate["binding_kind"], gate["binding_locator"],
+                                gate["binding_sha256"])
+        except JanusError as e:
+            unread = e
     if checked_sha256 is not None and bound is not None and bound != checked_sha256:
         raise JanusError(
             f"cannot record {state}: the bound artifact changed after it was "
@@ -1360,6 +1660,13 @@ def close_gate(
                 "rebinding was disabled, so Janus has no digest to record. The "
                 "gate remains open. Re-enable rebinding, or supersede and "
                 "re-raise the gate."
+            )
+        if isinstance(unread, GitUnavailableError):
+            raise JanusError(
+                f"cannot record {state}: gate {gate_id} is bound to a git commit, "
+                f"but {unread}, so Janus cannot record the bytes ruled on. The "
+                "bound commit itself may be intact. The gate remains open. Make "
+                "git runnable here, then rule again."
             )
         raise JanusError(
             f"cannot record {state}: gate {gate_id} is bound, but Janus cannot "
@@ -1397,7 +1704,12 @@ def close_gate(
             )
     except sqlite3.IntegrityError as e:
         conn.rollback()
-        raise JanusError(f"janus refused this ruling: {e}") from e
+        # Trigger text already starts "janus: ", and the CLI prefixes its own.
+        detail = _inert(str(e).removeprefix("janus: "))
+        noun = "ruling" if state in RULED_STATES else "closure"
+        raise JanusError(
+            f"the ledger refused this {noun}, and nothing was recorded: {detail}"
+        ) from e
     conn.commit()
     return get_gate(conn, gate_id)
 
@@ -1417,6 +1729,11 @@ def get_gate(conn: sqlite3.Connection, gate_id: str) -> dict | None:
     gate = dict(row)
     r = conn.execute("SELECT * FROM rulings WHERE gate_id = ?", (gate_id,)).fetchone()
     gate["ruling"] = dict(r) if r else None
+    if r:
+        # The terminal row is named `ruling` and its actor `ruled_by` for every
+        # terminal state; only approved and refused are rulings (ADR 0001).
+        # Added beside the existing keys so a JSON reader need not know that.
+        gate["ruling"]["is_ruling"] = r["state"] in RULED_STATES
     gate["state"] = r["state"] if r else "open"
     gate["options"] = [dict(o) for o in conn.execute(
         "SELECT * FROM gate_options WHERE gate_id = ? ORDER BY position", (gate_id,))]
@@ -1481,6 +1798,19 @@ def get_gate(conn: sqlite3.Connection, gate_id: str) -> dict | None:
     gate["effective_delivery_check"] = effective_check(
         conn, gate_id, "delivery", gate["delivery_check"])
     return gate
+
+
+def citing_gates(conn: sqlite3.Connection, gate_id: str) -> list[dict]:
+    """The gates that cite this one, oldest first, each with its current state.
+
+    A gate records only what IT cites, so a superseded gate had no pointer to
+    the gate that replaced it (usability review U11). Display only: nothing
+    here changes what either gate records.
+    """
+    return [dict(row) for row in conn.execute(
+        "SELECT g.id, COALESCE(r.state, 'open') AS state FROM gates g"
+        " LEFT JOIN rulings r ON r.gate_id = g.id"
+        " WHERE g.cites = ? ORDER BY g.raised_at, g.id", (gate_id,))]
 
 
 def latest_observation(conn: sqlite3.Connection, gate_id: str, kind: str) -> dict | None:

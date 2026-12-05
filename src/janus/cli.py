@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import errno
+import hashlib
 import io
 import json
 import os
@@ -166,7 +167,7 @@ def cmd_raise(a, conn) -> int:
     if a.quiet:
         print(gid)
     elif a.json:
-        print(json.dumps(recorded or core.get_gate(conn, gid), indent=2, default=str))
+        print(_gate_json(conn, recorded or core.get_gate(conn, gid)))
     else:
         if recorded:
             print(f"{gid}  [{recorded['state']}]  raised by {_shown(recorded['raised_by'])}")
@@ -182,7 +183,18 @@ def cmd_raise(a, conn) -> int:
             recorded["effective_delivery_check"] if recorded else a.delivery_check,
             file=sys.stderr if a.quiet or a.json else sys.stdout,
         )
+        _binding_advice(recorded["binding_sha256"] if recorded else binding,
+                        file=sys.stderr if a.quiet or a.json else sys.stdout)
     return 0
+
+
+def _binding_advice(binding, *, file) -> None:
+    # Same moment, same reason as the advice below: an unbound ruling binds no
+    # bytes, and nothing later can attach the ones that were meant (U7).
+    if not binding:
+        print("  no binding — a ruling on this gate will bind no bytes, so nothing ties "
+              "it to\n              what the consumer acts on. --bind-kind file|git|text "
+              "--bind <path | repo@rev | text>.", file=file)
 
 
 def _raise_advice(decay_check, delivery_check, *, file) -> None:
@@ -229,13 +241,34 @@ def cmd_list_unmeasured_delivery(a) -> int:
         print("No approved gates lack a delivery check.")
     else:
         print(f"{len(gates)} approved gate(s) with unmeasured delivery\n")
-        for g in map(_display, gates):
+        for raw in gates:
+            g = _display(raw)
             print(f"{g['id']}  {g['question']}")
             for option in g["options"]:
                 if option["option_id"] == g["ruling"]["option_id"]:
                     print(f"    chose: {option['label']} ({option['option_id']})")
             print(f"    consumer: {g['consumer']}")
+            trouble = _binding_trouble(raw)
+            if trouble is not None and trouble.status == "drift":
+                print(f"    binding: CHANGED since the {trouble.basis} — this approval "
+                      f"does not cover today's bytes; janus show {g['id']}")
+            elif trouble is not None:
+                print(f"    binding: {_shown(trouble.sentence)}")
     return 0
+
+
+def _binding_trouble(gate: dict) -> core.BindingCheck | None:
+    """The binding re-check of a gate whose binding has drifted or cannot be
+    checked, or None when it matches, is unbound, or is inline text.
+
+    One helper for every listing that marks bindings, so they cannot disagree
+    with `show`. Inline text has nothing live to re-read and is never marked:
+    a marker on every text binding would teach the reader to skip it.
+    """
+    if not gate["binding_sha256"] or gate["binding_kind"] == "text":
+        return None
+    check = core.check_binding(gate)
+    return check if check.status in ("drift", "cannot_verify") else None
 
 
 def cmd_show(a, conn) -> int:
@@ -243,7 +276,7 @@ def cmd_show(a, conn) -> int:
     if g is None:
         raise JanusError(f"no such gate: {a.gate_id}")
     if a.json:
-        print(json.dumps(g, indent=2, default=str))
+        print(_gate_json(conn, g))
         return 0
     # Print from an escaped copy; decide from the record itself.
     raw, g = g, _display(g)
@@ -263,6 +296,9 @@ def cmd_show(a, conn) -> int:
         print(f"            was measuring the wrong thing: {r['reason']}")
     if g["cites"]:
         print(f"  cites     {g['cites']}")
+    citing = _display(core.citing_gates(conn, raw["id"]))
+    if citing:
+        print("  cited by  " + ", ".join(f"{c['id']} ({c['state']})" for c in citing))
     if g["options"]:
         print("\n  options:")
         for o in g["options"]:
@@ -288,14 +324,15 @@ def cmd_show(a, conn) -> int:
     if g["binding_sha256"]:
         print(f"\n  binding   {g['binding_kind']}:{g['binding_locator']}")
         print(f"            raised @ {g['binding_sha256'][:16]}")
-        expected, basis = core.binding_basis(raw)
+        check = core.check_binding(raw)
+        basis, sentence = check.basis, _shown(check.sentence)
         if basis == "ruling":
-            print(f"            ruling @ {expected[:16]}")
-        binding_ok, sentence = core.verify_binding(
-            raw["binding_kind"], raw["binding_locator"], expected)
-        if binding_ok is True:
+            print(f"            ruling @ {check.expected_sha256[:16]}")
+        if check.status == "match" and raw["binding_kind"] == "git":
+            print(f"            {sentence}")
+        elif check.status == "match":
             print(f"            current {basis}-time bytes match — {sentence}")
-        elif binding_ok is None:
+        elif check.status == "cannot_verify":
             print(f"            {sentence}")
         else:
             when = "THE RULING" if basis == "ruling" else "THE GATE WAS RAISED"
@@ -314,7 +351,23 @@ def cmd_show(a, conn) -> int:
                           "so Janus cannot tell approved delivery from unrelated drift.")
                 print("            The ruling remains evidence about its recorded bytes; "
                       "it does not follow the live artifact.")
-    if g["ruling"]:
+        ref_line = _git_ref_line(core.git_binding_detail(conn, raw))
+        if ref_line:
+            print(f"            {ref_line}")
+    if g["ruling"] and g["ruling"]["state"] not in core.RULED_STATES:
+        # Withdrawn, expired and superseded close a gate because nobody ruled.
+        # Printed under RULED they claimed a ruling, "ruled on bytes: NONE
+        # RECORDED" called a readable artifact unreadable, and the authority
+        # line asked for a digest no ruling recorded (usability review U6).
+        r = g["ruling"]
+        print(f"\n  CLOSED    {r['state']} by {r['ruled_by']} at {r['ruled_at']} (no ruling)")
+        print(f"            reason: {r['reason']}")
+        fact = _closure_fact(raw, raw["ruling"]["ruled_by"])
+        if fact:
+            print(f"            {fact}")
+        print("            Nobody ruled: nothing was decided here, and nothing here "
+              "can be cited as a decision.")
+    elif g["ruling"]:
         r = g["ruling"]
         print(f"\n  RULED     {r['state']} by {r['ruled_by']} at {r['ruled_at']}")
         if r["state"] in core.RULED_STATES and core.relaying_seat(r["ruled_by"]):
@@ -322,8 +375,13 @@ def cmd_show(a, conn) -> int:
                   "Janus cannot tell whether a human made this ruling, and it is "
                   "never counted as a human label")
         print(f"            reason: {r['reason']}")
-        if r["option_id"]:
+        # Only an approval chooses (ADR 0001). A refusal written before
+        # migration 0009 may name an option; it is shown, never as a choice.
+        if r["option_id"] and r["state"] == "approved":
             print(f"            chose:  {r['option_id']}")
+        elif r["option_id"]:
+            print(f"            names option {r['option_id']}, but a refusal chooses "
+                  "nothing: this is not a choice")
         if r["bound_sha256"] is None and g["binding_sha256"]:
             # A missing digest printed as no line at all, which reads exactly
             # like a gate that had no binding to begin with. Absent is not fine.
@@ -334,8 +392,7 @@ def cmd_show(a, conn) -> int:
             if g["binding_sha256"] and r["bound_sha256"] != g["binding_sha256"]:
                 print("            note: artifact had already changed between "
                       "raise and ruling")
-        print("\n  Reading this ruling is not authority. Re-verify the digest "
-              "against the live artifact before acting.")
+        print(f"\n  {_ruling_authority_note(raw)}")
         if g["decision_feedback"]:
             feedback = g["decision_feedback"]
             print(f"            feedback: {', '.join(feedback['reason_codes'])}")
@@ -362,6 +419,53 @@ def cmd_show(a, conn) -> int:
             verdict = core.check_verdict(o["kind"], o["exit_code"])
             print(f"    {o['at']} {o['kind']}: exit={o['exit_code']} ({verdict})")
     return 0
+
+
+def _gate_json(conn, gate: dict) -> str:
+    """The gate record every `--json` gate view prints, plus the binding re-check.
+
+    The added keys are the same `core.check_binding` result `show` prints:
+    `binding_status` (match | drift | cannot_verify | unbound), the live digest
+    when Janus could read one, which recorded digest it was compared with, and
+    for a git binding the bound commit and where the requested name points now.
+    """
+    check = core.check_binding(gate)
+    return json.dumps({
+        **gate,
+        "binding_status": check.status,
+        "binding_live_sha256": check.live_sha256,
+        "binding_basis": check.basis,
+        "binding_git": core.git_binding_detail(conn, gate),
+    }, indent=2, default=str)
+
+
+def _git_ref_line(detail: dict | None) -> str | None:
+    """Where the name a git binding was asked for points now (review U4)."""
+    if not detail or not detail["commit"]:
+        return None
+    ref, bound, state = (_shown(detail["requested_ref"]), detail["commit"][:12],
+                         detail["requested_ref_state"])
+    if state == "unchanged":
+        return f"requested as {ref}, which still points at the bound commit"
+    if state == "moved":
+        return (f"{ref} now at {detail['requested_ref_now'][:12]}; bound {bound} — "
+                f"the binding does not follow {ref}")
+    if state == "gone":
+        return f"{ref} no longer resolves here; bound {bound} — act on the bound commit"
+    return None
+
+
+def _ruling_authority_note(gate: dict) -> str:
+    if not gate["binding_sha256"]:
+        # "Re-verify the digest" on a gate that never had one sent the reader
+        # looking for bytes that were never bound (U7).
+        return ("Reading this ruling is not authority. It binds no bytes: the gate had "
+                "no binding, so nothing here identifies what the consumer acts on.")
+    if gate["binding_kind"] == "git":
+        return ("Reading this ruling is not authority. Act on exactly the bound commit, "
+                "not on a branch name, and re-verify it before acting.")
+    return ("Reading this ruling is not authority. Re-verify the digest against the "
+            "live artifact before acting.")
 
 
 def _check_export_target(directory: int, name: str, ledger: Path) -> None:
@@ -564,6 +668,20 @@ def _human_export_receipt(receipt: dict) -> str:
                          "tell whether a human made this ruling; not a human label)")
         elif event_type is not None:
             lines.append(f"Terminal event: {event_type}")
+        # Both versions: v1 carries a relaying seat only in the actor, and a
+        # consumer must not have to parse it out to know (usability review U3).
+        actor = decision.get("actor")
+        if actor is not None:
+            lines.append(f"Actor: {ascii(actor)}")
+            if decision["state"] not in core.RULED_STATES:
+                note = "a closure: nobody ruled"
+            elif decision["relayed"]:
+                note = "Janus cannot tell whether a human made this ruling; not a human label"
+            else:
+                note = "no seat in the actor; the OS account's own ruling"
+            relayed = (f"yes, by seat {ascii(core.relaying_seat(actor))}"
+                       if decision["relayed"] else "no")
+            lines.append(f"Relayed: {relayed} ({note})")
         lines.append(f"Consumer: {ascii(decision['consumer'])}")
         option = decision["selected_option"]
         if option is not None:
@@ -773,10 +891,13 @@ _CLOSING_NOTE = {
                 "re-verifies before acting.",
     "refused": "This records that a human ruled. It grants nothing: the consumer "
                "re-verifies before acting.",
-    "withdrawn": "NOBODY RULED — the raiser took the question back. Nothing was decided "
+    # Who withdrew and whether a horizon passed come from the record
+    # (`_closure_fact`), never from the verb: any seat can withdraw, and
+    # `expire` can run before the horizon (usability review U6).
+    "withdrawn": "NOBODY RULED — the question was taken back. Nothing was decided "
                  "here, so nothing here can be cited as a decision.",
-    "expired": "NOBODY RULED — time ran out. A closed gate is not an answer; if the "
-               "question still matters it has to be raised again.",
+    "expired": "NOBODY RULED — the gate closed unanswered. A closed gate is not an "
+               "answer; if the question still matters it has to be raised again.",
     "superseded": "NOBODY RULED — the world moved past the question. The reason records "
                   "WHAT overtook it, never that anything was decided.",
 }
@@ -790,10 +911,37 @@ def _relayed_note(actor: str) -> str:
     )
 
 
-def _closing_note(state: str, actor: str) -> str:
-    if state in core.RULED_STATES and core.relaying_seat(actor):
-        return _relayed_note(actor)
-    return _CLOSING_NOTE[state]
+def _closure_fact(gate: dict, actor: str) -> str | None:
+    """What the record says about a withdrawal or expiry beyond its verb.
+
+    `gate` and `actor` are the record itself, not a `_display` copy: actors
+    are compared as written, and every quoted value is escaped here. A
+    supersession's reason already says what overtook it.
+    """
+    state, at = gate["state"], gate["ruling"]["ruled_at"]
+    if state == "withdrawn":
+        if actor == gate["raised_by"]:
+            return "Withdrawn by its raiser."
+        return (f"Withdrawn by {_shown(actor)}, not by its raiser "
+                f"{_shown(gate['raised_by'])}.")
+    if state == "expired":
+        horizon = gate["horizon"]
+        if not horizon:
+            return "It had no horizon, so no deadline had passed when it closed."
+        # The board's overdue test: a horizon is the last day an answer is needed.
+        if str(horizon)[:10] < str(at)[:10]:
+            return f"Time ran out: its horizon {_shown(horizon)} had passed."
+        return (f"Closed before its horizon {_shown(horizon)} passed, so time had "
+                "not run out.")
+    return None
+
+
+def _closing_note(gate: dict, actor: str) -> str:
+    state = gate["state"]
+    if state in core.RULED_STATES:
+        return _relayed_note(actor) if core.relaying_seat(actor) else _CLOSING_NOTE[state]
+    fact = _closure_fact(gate, actor)
+    return f"{_CLOSING_NOTE[state]} {fact}" if fact else _CLOSING_NOTE[state]
 
 
 def _close(a, conn, state: str, reason: str) -> int:
@@ -802,15 +950,10 @@ def _close(a, conn, state: str, reason: str) -> int:
     if g is None:
         raise JanusError(f"no such gate: {a.gate_id}")
     expected = getattr(a, "expect_sha256", None)
+    reviewed = None
     if expected is not None:
         expected = expected.strip().lower()
-        if not re.fullmatch(r"[0-9a-f]{64}", expected):
-            raise JanusError("--expect-sha256 takes a full 64-character SHA-256 hex digest")
-        if not g["binding_sha256"]:
-            raise JanusError(
-                f"gate {a.gate_id} has no binding, so --expect-sha256 has no bytes "
-                "to check. The gate remains open."
-            )
+        reviewed = _reviewed_digests(g, expected)
     # Warn BEFORE writing when the bytes drifted — the human should know what
     # they are actually ruling on. The artifact is read ONCE here, and that
     # digest is the one compared, shown and recorded; core.close_gate refuses
@@ -820,6 +963,16 @@ def _close(a, conn, state: str, reason: str) -> int:
         try:
             checked = core.live_digest(
                 g["binding_kind"], g["binding_locator"], g["binding_sha256"])
+        except core.GitUnavailableError as e:
+            # The bound commit may be intact; git is what failed. "Restore the
+            # artifact" sent the reader after the wrong problem (U10).
+            raise JanusError(
+                f"refusing to rule while the binding is unverifiable: CANNOT VERIFY — "
+                f"{e}. Janus reads the bound commit with git to record the bytes "
+                "ruled on, and the commit itself may be intact. Make git runnable "
+                "here (install it, or put it on PATH), then decide again. The gate "
+                "remains open."
+            ) from e
         except JanusError as e:
             # A refusal here protects Janus's own record contract; it does not
             # answer whether any consumer may act. Persisting an approved or
@@ -831,22 +984,32 @@ def _close(a, conn, state: str, reason: str) -> int:
                 "A ruling must record the bytes ruled on. Restore the artifact, "
                 "or supersede and re-raise the gate with a readable binding."
             ) from e
-        if expected is not None and checked != expected:
+        if reviewed is not None and checked not in reviewed:
+            rev = core.git_locator(g["binding_locator"])[1] if g["binding_kind"] == "git" else ""
+            live = (f"bound commit {rev[:12]}" if re.fullmatch(r"[0-9a-f]{40,64}", rev)
+                    else f"live {checked[:16]}")
             raise JanusError(
                 f"refusing to rule: the bound artifact is not the bytes you reviewed "
-                f"(--expect-sha256 {expected[:16]}, live {checked[:16]}). The gate "
+                f"(--expect-sha256 {expected[:16]}, {live}). The gate "
                 "remains open."
             )
         ok, sentence = core.compare_binding(g["binding_sha256"], checked)
         if ok is False:
             print(f"warning: {sentence}", file=sys.stderr)
             # A matching --expect-sha256 names the exact bytes reviewed, which
-            # is a stronger confirmation than --yes.
-            if not a.yes and expected is None:
+            # is the confirmation to prefer. --yes used to confirm drift too,
+            # but it is also "skip the prompt" everywhere else, so a script
+            # passing it out of habit ruled on bytes nobody reviewed (U8).
+            if reviewed is None and not getattr(a, "accept_drift", False):
                 raise JanusError(
-                    "refusing to rule on drifted bytes without --yes. The gate "
-                    "was raised against different content; confirm you have "
-                    "reviewed what is there now."
+                    "refusing to rule on drifted bytes: the bound artifact changed "
+                    f"since the gate was raised (raised @ {g['binding_sha256'][:16]}, "
+                    f"now @ {checked[:16]}). Review what is there now, then pass "
+                    "--expect-sha256 <the digest you reviewed> to rule on exactly "
+                    "those bytes, or --accept-drift to rule on whatever the artifact "
+                    "holds when the ruling is written. "
+                    + ("--yes does not confirm drift. " if getattr(a, "yes", False) else "")
+                    + "The gate remains open."
                 )
     g = core.close_gate(conn, a.gate_id, state=state, reason=reason, actor=actor,
                         option_id=getattr(a, "option", None),
@@ -854,13 +1017,13 @@ def _close(a, conn, state: str, reason: str) -> int:
                         counterfactual=getattr(a, "counterfactual", None),
                         checked_sha256=checked)
     if getattr(a, "json", False):
-        print(json.dumps(g, indent=2, default=str))
-        print("  " + _closing_note(g["state"], actor), file=sys.stderr)
+        print(_gate_json(conn, g))
+        print("  " + _closing_note(g, actor), file=sys.stderr)
         return 0
     print(f"{a.gate_id} is now {g['state']} (by {_shown(actor)})")
     if g["ruling"] and g["ruling"]["bound_sha256"]:
         print(f"  ruled on bytes @ {g['ruling']['bound_sha256'][:16]}")
-    print("  " + _closing_note(g["state"], actor))
+    print("  " + _closing_note(g, actor))
     if state in core.RULED_STATES and core.relaying_seat(actor):
         print("  relayed rulings are not labels; policy evaluation will not learn "
               "from this ruling")
@@ -870,19 +1033,82 @@ def _close(a, conn, state: str, reason: str) -> int:
     return 0
 
 
+def _refuse_malformed_close(a, conn, state: str) -> None:
+    """Refuse a close Janus will not write, before any bound bytes are read.
+
+    `core.close_gate` refuses the same closes; asking first means a missing
+    reason or option is reported as itself, in terms of the flags, and not
+    after a drift warning about bytes that were never going to be ruled on.
+    """
+    g = core.get_gate(conn, a.gate_id)
+    if g is None:
+        raise JanusError(f"no such gate: {a.gate_id}")
+    option = getattr(a, "option", None)
+    if g["ruling"] is None and state == "refused" and option is not None:
+        raise JanusError(
+            "--option goes with --approve only: a refusal chooses nothing, so it "
+            "names no option. Refuse without --option, or approve the option you "
+            f"mean with --approve. Gate {a.gate_id} remains open."
+        )
+    if g["ruling"] is None and state == "approved" and g["options"] and option is None:
+        raise JanusError(
+            f"gate {a.gate_id} offers options, so --approve needs --option naming "
+            f"one of them: {core.option_choices(g)}. The gate remains open."
+        )
+    core.refuse_closure(g, state=state, reason=a.reason, option_id=option)
+
+
+def _reviewed_digests(g: dict, expected: str) -> set[str]:
+    """The binding digests an `--expect-sha256` value names, or a refusal.
+
+    A file or text binding takes its SHA-256 (64 hex). A git binding records
+    the SHA-256 of the commit id's hex text, which nobody has to hand, so it
+    also takes the full commit id itself (40 hex, or 64 in a SHA-256
+    repository). Both readings name the same commit, so a 64-hex value is
+    accepted under either.
+    """
+    git = g["binding_kind"] == "git"
+    if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", expected):
+        raise JanusError(
+            "--expect-sha256 takes a full 64-character SHA-256 hex digest, or for a "
+            "git-bound gate the full commit id"
+        )
+    if not g["binding_sha256"]:
+        raise JanusError(
+            f"gate {g['id']} has no binding, so --expect-sha256 has no bytes "
+            "to check. The gate remains open."
+        )
+    if len(expected) == 40 and not git:
+        raise JanusError(
+            f"--expect-sha256 got 40 hex characters, which is a git commit id, but "
+            f"gate {g['id']} is bound to {g['binding_kind']} bytes. Pass the full "
+            "64-character SHA-256 of what you reviewed (for a file, what sha256sum "
+            "prints). The gate remains open."
+        )
+    reviewed = {expected} if len(expected) == 64 else set()
+    if git:
+        reviewed.add(hashlib.sha256(expected.encode()).hexdigest())
+    return reviewed
+
+
 def cmd_decide(a, conn) -> int:
-    return _close(a, conn, "approved" if a.approve else "refused", a.reason)
+    state = "approved" if a.approve else "refused"
+    _refuse_malformed_close(a, conn, state)
+    return _close(a, conn, state, a.reason)
 
 
 def cmd_withdraw(a, conn) -> int:
+    _refuse_malformed_close(a, conn, "withdrawn")
     return _close(a, conn, "withdrawn", a.reason)
 
 
 def cmd_expire(a, conn) -> int:
+    _refuse_malformed_close(a, conn, "expired")
     return _close(a, conn, "expired", a.reason)
 
 
 def cmd_supersede(a, conn) -> int:
+    _refuse_malformed_close(a, conn, "superseded")
     return _close(a, conn, "superseded", a.reason)
 
 
@@ -1241,6 +1467,9 @@ def cmd_board(a, conn) -> int:
         promised.append({"g": g, "secs": secs, "age": age, "status": status,
                          "observation": observation})
     promised.sort(key=lambda r: (r["status"] != "not landed", -r["secs"]))
+    # Every gate on the board whose binding no longer holds, in one line (U5).
+    binding_trouble = [(r["g"]["id"], t.status) for r in rows + promised
+                        if (t := _binding_trouble(r["g"])) is not None]
 
     if as_json:
         # Built from the same sorted rows the text renders below, so the two
@@ -1292,7 +1521,8 @@ def cmd_board(a, conn) -> int:
         "Reading this board is not authority to act.",
     ]
     footer = full_footer if a.all or height >= 18 else compact_footer
-    fixed_lines = 2 + len(footer) + bool(promised) + bool(unwatched)
+    fixed_lines = (2 + len(footer) + bool(promised) + bool(unwatched)
+                   + bool(binding_trouble))
     row_budget = max(height - fixed_lines, 0)
 
     if a.all:
@@ -1360,6 +1590,10 @@ def cmd_board(a, conn) -> int:
                 f"  {hidden_p} more promise(s) below the fold; janus board --all shows all."
             )
 
+    if binding_trouble:
+        output.append(f"  BINDING NOT HOLDING — {len(binding_trouble)}: " + ", ".join(
+            f"{_shown(gid)} {'changed' if status == 'drift' else 'unverifiable'}"
+            for gid, status in binding_trouble))
     if unwatched:
         output.append(unwatched_hint)
 
@@ -1504,9 +1738,24 @@ def cmd_stats(a, conn) -> int:
               "this measure is defined over")
 
     print(f"\nCLOSED      {_pct(d['closed'], d['raised'])}   ·   open {d['open']}")
+    # Only a ruling that passes core.is_human_label earns "a human actually
+    # ruled". A ruling relayed by a seat was annotated the same way, so a
+    # ledger whose only ruling was relayed read "100% ← a human actually
+    # ruled" (usability review U3). Both figures cover every gate.
+    human = {"approved": d["decision_learning"]["approvals"],
+             "refused": d["decision_learning"]["refusals"]}
     for state in core.TERMINAL_STATES:
         n = d["closed_by_state"].get(state, 0)
-        tail = "  ← a human actually ruled" if state in core.RULED_STATES and n else ""
+        tail = ""
+        if state in core.RULED_STATES and n:
+            relayed = n - human[state]
+            if not relayed:
+                tail = "  ← a human actually ruled"
+            elif not human[state]:
+                tail = "  ← relayed by a seat; not counted as a human ruling"
+            else:
+                tail = (f"  ← a human actually ruled {human[state]} · relayed by a "
+                        f"seat {relayed}")
         print(f"  {state:<24}{_pct(n, d['closed'])}{tail}")
 
     t = d["time_to_ruling_seconds"]
@@ -1730,9 +1979,9 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
 
 _DB_HELP = ("ledger path (default: $JANUS_DB if set, else ~/.janus/janus.db); "
             "accepted before or after the subcommand")
-_SEAT_HELP = ("declared seat, appended to your OS user (default: $JANUS_SEAT); a ruling "
-              "recorded under a seat is relayed by it. Accepted before or after the "
-              "subcommand")
+_SEAT_HELP = ("declared seat, appended to your OS user (default: $JANUS_SEAT; an empty "
+              "seat is refused); a ruling recorded under a seat is relayed by it. "
+              "Accepted before or after the subcommand")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1786,9 +2035,15 @@ def build_parser() -> argparse.ArgumentParser:
     ls.add_argument("--json", action="store_true")
     ls.set_defaults(fn=cmd_list)
 
-    sh = sub.add_parser("show", help="show one gate, and whether its binding still holds")
+    sh = sub.add_parser(
+        "show",
+        help="show one gate, and re-check its binding now: match, drift, or cannot "
+             "verify (a git binding: whether the bound commit is still there)",
+    )
     sh.add_argument("gate_id")
-    sh.add_argument("--json", action="store_true")
+    sh.add_argument("--json", action="store_true",
+                    help="the gate record plus binding_status (match | drift | "
+                         "cannot_verify | unbound) and the live digest when known")
     sh.set_defaults(fn=cmd_show)
 
     ex = sub.add_parser(
@@ -1894,26 +2149,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="what fact would have changed the ruling (max 500 chars; needs a reason code)",
     )
     d.add_argument("--option", help="required when the gate offers options")
-    d.add_argument("--yes", action="store_true", help="rule even though bytes drifted")
+    d.add_argument("--yes", action="store_true",
+                   help="accepted for compatibility; it does not confirm drifted bytes "
+                        "(use --expect-sha256 or --accept-drift)")
     d.add_argument(
         "--expect-sha256",
         metavar="DIGEST",
-        help="the SHA-256 of the bound bytes you reviewed (sha256sum of a bound file); "
-             "refuse unless the artifact still has it",
+        help="the bound bytes you reviewed: a file's SHA-256 (what sha256sum prints), "
+             "or for a git binding the full commit id (its binding digest, the SHA-256 "
+             "of the commit id's hex text, also works). Refuses unless the artifact "
+             "still has them; a match also confirms bytes that drifted since raise",
+    )
+    d.add_argument(
+        "--accept-drift",
+        action="store_true",
+        help="rule even though the bound bytes changed since the gate was raised, on "
+             "whatever the artifact holds when the ruling is written. Prefer "
+             "--expect-sha256, which names the bytes you reviewed",
     )
     d.add_argument("--json", action="store_true",
                    help="print the closed gate as JSON; the closing note goes to stderr")
     d.set_defaults(fn=cmd_decide)
 
     for name, fn, helptext in (
-        ("withdraw", cmd_withdraw, "the raiser retracts the question"),
-        ("expire", cmd_expire, "time ran out; nobody ruled"),
+        ("withdraw", cmd_withdraw, "take the question back; nobody ruled. Any seat may "
+                                   "withdraw, and who withdrew is recorded"),
+        ("expire", cmd_expire, "close it unanswered, usually once its horizon has "
+                               "passed; nobody ruled"),
         ("supersede", cmd_supersede, "the world moved past it"),
     ):
         s = sub.add_parser(name, help=helptext)
         s.add_argument("gate_id")
         s.add_argument("--reason", required=True)
-        s.add_argument("--yes", action="store_true")
+        # Accepted so existing scripts keep working; it never did anything here.
+        s.add_argument("--yes", action="store_true", help=argparse.SUPPRESS)
         s.add_argument("--json", action="store_true",
                        help="print the closed gate as JSON; the closing note goes to stderr")
         s.set_defaults(fn=fn)

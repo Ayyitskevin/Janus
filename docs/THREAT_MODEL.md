@@ -182,19 +182,31 @@ so, and it is never counted as a human label. Any `+` in the recorded actor
 counts, even after a malformed seat another writer stored. A ruling with no seat is the OS
 user's own. Janus still cannot tell a person at a terminal from an agent that
 runs as the same user without declaring a seat; attribution names the account
-that wrote the row, not who decided. Export v1 marks every approved or refused
-ruling `human_ruling` and carries the seat only in `actor`, and v1 cannot
-change. `janus export --format v2` types a ruling relayed by a seat
-`relayed_ruling`, and `verify-export` refuses a v2 export that types it
-otherwise, even with recomputed digests. v1 stays the default until consumers
-accept v2, so a consumer that reads v1 must still treat a seat in `actor` as
-relayed ([export v2](spec/export-v2.md)).
+that wrote the row, not who decided. An empty seat opened that gap by accident:
+`--seat ""` from a wrapper whose variable was unset replaced a correct
+`JANUS_SEAT` and recorded the agent's ruling as the OS user's own, so an empty
+or blank seat from either source is now refused (usability review U1).
+Export v1 marks every approved or refused ruling `human_ruling` and carries the
+seat only in `actor`, and v1 cannot change. `janus export --format v2` types a
+ruling relayed by a seat `relayed_ruling`, and `verify-export` refuses a v2
+export that types it otherwise, even with recomputed digests. v1 stays the
+default until consumers accept v2, so a consumer that reads v1 must still treat
+a seat in `actor` as relayed ([export v2](spec/export-v2.md)). Until 2026-12
+the v1 verification receipt, which the handoff flow tells a consumer to rely
+on, carried no actor at all (usability review U3). `verify-export` now reports
+the terminal event's `actor` and a `relayed` flag, true when that actor carries
+a seat, for v1 and v2 alike; the export document itself is unchanged, and an
+existing trusted receipt still verifies because it pins only the gate and the
+document digest.
 
-**Silent wrong supersession.** `superseded` is the only terminal state settable
-by someone who is neither raiser nor ruler, so it is the easiest to get wrong or
-abuse. Mitigation is attribution and append-only history rather than
-restriction: a wrong close is visible, answerable, and cheap to re-raise. A
-digest would not help — it proves what overtook a gate, never that it did.
+**Silent wrong supersession.** `superseded` was designed as the only terminal
+state settable by someone who is neither raiser nor ruler, so it is the easiest
+to get wrong or abuse. The code is broader: any seat can also withdraw or
+expire a gate. Every such close records who made it, and `show` and the closing
+note name that closer instead of assuming the raiser. Mitigation is
+attribution and append-only history rather than restriction: a wrong close is
+visible, answerable, and cheap to re-raise. A digest would not help — it proves
+what overtook a gate, never that it did.
 
 **A revised check that lies.** Migration 0002 lets a check be corrected, because
 one written at raise time can measure something adjacent to the question and
@@ -216,9 +228,19 @@ by Janus and enforced by the consumer — never by Janus, which would put it in
 the permission path. `decide` reads the artifact once and records the digest it
 checked; bytes that change between that check and the write refuse the ruling
 rather than bind bytes nobody checked, and `--expect-sha256` ties the ruling to
-the digest the human reviewed. A git revision must resolve, through
+the digest the human reviewed (for a git binding, the reviewed commit id). Bytes
+that drifted since the gate was raised are refused unless `--expect-sha256`
+names them or `--accept-drift` explicitly accepts them. `--yes` no longer does:
+it means "skip the prompt" everywhere else, so a script passing it out of habit
+ruled on bytes nobody reviewed. A git revision must resolve, through
 `rev-parse --verify --end-of-options`, to a full commit id, so an option-like
-revision cannot bind the digest of git's echoed text.
+revision cannot bind the digest of git's echoed text. The revision name the
+raiser gave is kept only as an advisory `binding_ref` audit event, written by
+the raiser in the raise transaction; it is re-resolved through the same
+`--end-of-options` path, displayed escaped, and never used to identify the
+bound bytes. A branch that moved after binding is reported as moved, not as
+drift: the bound commit is unchanged, and the consumer must act on that commit,
+not on the branch name.
 
 **Unaccountable decision-making.** ADR 0006 permits a progression toward
 delegated machine verdicts, which creates the project's sharpest new threat: a

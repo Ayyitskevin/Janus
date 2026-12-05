@@ -81,7 +81,8 @@ specification](docs/spec/export-v1.md). Verifying an export proves content
 identity only; it does not turn a ruling into permission to act.
 
 v1 types every approved or refused ruling `human_ruling`, including a ruling
-relayed by a seat, which it shows only in `actor`. `janus export --format v2`
+relayed by a seat, which it shows only in `actor`. `verify-export` reports that
+actor and a `relayed` flag for either version. `janus export --format v2`
 types that ruling `relayed_ruling` instead. v2 is otherwise v1 under new schema
 IDs, plus one semantics entry. `verify-export` accepts both and refuses a v2
 export whose type disagrees with its actor. v1 stays the default until
@@ -112,11 +113,15 @@ Use the export's `integrity.document_sha256` from the trusted source. Reformatti
 the JSON changes the file bytes but preserves that digest. With no expectations,
 success means the file passed its internal format and integrity checks. With
 both flags, the receipt identifies the exact decision and version the conductor
-sent. It includes the recorded state, consumer, selected option and
-binding-evidence status. A complete-ledger export gives a count and digest and
-cannot satisfy `--expect-gate`. A failed verification exits 2 with a diagnostic
-on stderr and no receipt. The reviewer still checks current proposal bytes,
-delivery evidence and their own authority before acting.
+sent. It includes the recorded state, consumer, binding-evidence status, the
+option an approval selected (a refusal selects none), the `actor` who wrote the
+terminal event, and `relayed`: true when that actor carries a seat
+(`<os_user>+<seat>`). Treat a relayed ruling as relayed, never as a human
+label, in v1 as in v2; for an open gate both are null. A complete-ledger
+export gives a count and digest and cannot satisfy `--expect-gate`. A failed
+verification exits 2 with a diagnostic on stderr and no receipt. The reviewer
+still checks current proposal bytes, delivery evidence and their own authority
+before acting.
 
 For a file-bound human ruling, the consumer can also check a local copy of the
 proposal, even after a rename. Hash the proposed file directly and use the gate
@@ -147,6 +152,11 @@ substitution, `raise --quiet` prints the bare id and nothing else on stdout. `--
 into a lowercase name: under zsh, `GID`/`UID`/`EGID`/`EUID` are special parameters and
 assigning `GID=$(janus raise ...)` calls setgid(2), which fails with "(eval):1: failed to
 change group ID: operation not permitted" — a shell behavior, never a Janus one.
+
+In that shape a closed gate's terminal event is the `ruling` object, and its
+actor is `ruled_by`, whatever the state. `ruling.is_ruling` is true only for
+`approved` and `refused`: a withdrawn, expired or superseded gate was closed,
+and nobody ruled on it.
 
 An agent that polls can read the board and run checks as data too:
 
@@ -475,9 +485,38 @@ loosely can be replayed against a different artifact.
 `decide` reads a bound artifact once. The digest it compares with the binding
 is the digest it records, and if the artifact changes before the ruling is
 written the ruling is refused and the gate stays open. To rule only on the
-exact bytes you reviewed, pass `--expect-sha256 <digest>` (for a file, the
-digest `sha256sum` prints); a matching digest also confirms bytes that changed
-since the gate was raised. A git binding resolves only to a full commit id.
+exact bytes you reviewed, pass `--expect-sha256`: for a file, the digest
+`sha256sum` prints; for a git binding, the full commit id you reviewed (its
+binding digest works too). A matching value also confirms bytes that changed
+since the gate was raised. Without one, `decide` refuses drifted bytes;
+`--accept-drift` rules on whatever the artifact holds when the ruling is
+written. `--yes` does not confirm drift: it is accepted so existing scripts
+keep working, and on bytes that did not drift it changes nothing.
+
+A git binding (`--bind-kind git --bind <repo>@<rev>`) resolves the revision to
+a full commit id when the gate is raised and binds that commit, never the name.
+Its locator is `<repo>@<commit id>`, and its digest is the SHA-256 of the
+commit id's hex text, which a consumer re-derives from the commit it is about
+to act on: `printf %s "$commit" | sha256sum`. Act on exactly that commit, not on
+a branch name. Janus also keeps the name the raiser asked for, as a
+`binding_ref` audit event beside the binding (the locator and export shapes are
+unchanged), so `show` can say when the name has moved on:
+`feature/x now at <commit>; bound <commit>`. The name only explains where the
+commit came from; it never identifies the bound bytes.
+
+`show` re-checks the binding every time it runs. `show --json`, and the
+`--json` output of `raise`, `decide`, `withdraw`, `expire` and `supersede`, add
+the same result as data: `binding_status` is `match`, `drift`,
+`cannot_verify` or `unbound`; `binding_live_sha256` is the digest read now,
+when Janus could read one; `binding_basis` says whether that was compared with
+the raise-time or the ruling-time digest; and `binding_git` gives a git
+binding's commit and where its requested name points now. An inline `text`
+binding has nothing live to re-read, so it always reads `cannot_verify`. The
+board adds one `BINDING NOT HOLDING` line naming every gate on it whose file or
+git binding drifted or cannot be checked, and `list --unmeasured-delivery`
+marks each such approval. A gate raised with no binding gets raise-time advice
+on the same stream as the other advice, and its ruling binds no bytes: `show`
+says so instead of asking you to re-verify a digest that does not exist.
 
 **`delivery` is evidence on a second axis.** A post-ruling check may report that
 the approved effect landed. It does not mutate the ruling, prove causality, name
@@ -514,7 +553,9 @@ insistent.
 - **It never impersonates a person.** Human rulings and machine predictions or
   verdicts use separate records, identities, and language. A ruling recorded
   under a seat (`--seat`, `JANUS_SEAT`) was relayed by that seat: Janus says so
-  and never counts it as a human label. Identity is the effective OS user, not
+  and never counts it as a human label. An empty seat from either source is
+  refused, never read as "no seat"; to write as the OS user alone, omit
+  `--seat` and unset `JANUS_SEAT`. Identity is the effective OS user, not
   `$USER`, and names the account that wrote a row, not who decided.
 - **It never delegates fleet RED classes under current doctrine.** Security,
   money/legal, live-data migration, infrastructure, and public or irreversible
