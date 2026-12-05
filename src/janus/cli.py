@@ -1944,6 +1944,15 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
     problems += len(trigger_findings)
     if not trigger_findings:
         print("triggers    match the packaged migrations")
+    # Guards refuse a rewrite from now on; they cannot show one made while a
+    # guard was missing. A terminal row and its closing audit event are written
+    # together, so a rewrite of one of them leaves the pair disagreeing.
+    closing_findings = core.closing_findings(conn)
+    for finding in closing_findings:
+        print(f"closings    FAILED — {finding}")
+    problems += len(closing_findings)
+    if not closing_findings:
+        print("closings    every terminal row matches its closing audit event")
     open_gates = core.list_gates(conn, state="open")
     print(f"open gates  {len(open_gates)}")
     drifted = 0

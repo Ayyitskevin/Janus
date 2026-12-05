@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import subprocess
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1099,6 +1100,68 @@ def trigger_findings(conn: sqlite3.Connection) -> list[str]:
         f"trigger {name} is not created by any applied migration"
         for name in sorted(set(present) - set(expected))
     ]
+    return findings
+
+
+def closing_disagreement(
+    terminal: tuple[str, str, str] | None,
+    events: Iterable[tuple[str, str, str | None]],
+) -> str | None:
+    """Why a gate's terminal row and its audit log disagree, or None.
+
+    `terminal` is the row's (state, actor, reason), None for an open gate;
+    `events` are the gate's audit events as (verb, actor, detail). Every
+    writer since the first release has written the terminal row and one audit
+    event with verb = state, the same actor and detail = reason[:120], in one
+    transaction (close_gate). A row rewritten after that — the REPLACE of
+    independent re-review R1 turned an approval into a refusal — no longer
+    matches the event beside it, so `doctor` and the exporter both refuse to
+    vouch for it. A rewrite of both rows together is not caught here; only an
+    earlier export or backup shows it.
+    """
+    closing = [event for event in events if event[0] in TERMINAL_STATES]
+    if terminal is None:
+        if closing:
+            return f"it is open, but its audit log records it {closing[0][0]}"
+        return None
+    state, actor, reason = terminal
+    if not closing:
+        return f"its {state} row has no closing audit event"
+    if len(closing) > 1:
+        return f"its audit log records {len(closing)} closing events, not one"
+    verb, by, detail = closing[0]
+    if verb != state:
+        return f"its terminal row says {state}, its closing audit event says {verb}"
+    if by != actor:
+        return f"its {state} row and its closing audit event name different actors"
+    if detail != reason[:120]:
+        return f"its {state} row and its closing audit event give different reasons"
+    return None
+
+
+def closing_findings(conn: sqlite3.Connection) -> list[str]:
+    """Gates whose terminal row disagrees with its closing audit event."""
+    terminal: dict[str, tuple[str, str, str]] = {
+        r["gate_id"]: (r["state"], r["ruled_by"], r["reason"])
+        for r in conn.execute("SELECT gate_id, state, ruled_by, reason FROM rulings")
+    }
+    events: dict[str, list[tuple[str, str, str | None]]] = {}
+    marks = ",".join("?" for _ in TERMINAL_STATES)
+    for r in conn.execute(
+        f"SELECT gate_id, verb, actor, detail FROM audit_events WHERE verb IN ({marks})"
+        " AND gate_id IS NOT NULL ORDER BY id", TERMINAL_STATES,
+    ):
+        events.setdefault(r["gate_id"], []).append((r["verb"], r["actor"], r["detail"]))
+    gates = {r["id"] for r in conn.execute("SELECT id FROM gates")}
+    findings = []
+    for gate_id in sorted(set(terminal) | set(events)):
+        if gate_id not in gates:
+            findings.append(f"{_inert(gate_id)} — a terminal row or closing event "
+                            "names a gate that does not exist")
+            continue
+        why = closing_disagreement(terminal.get(gate_id), events.get(gate_id, []))
+        if why is not None:
+            findings.append(f"{_inert(gate_id)} — {why}")
     return findings
 
 

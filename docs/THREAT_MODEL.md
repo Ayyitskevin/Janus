@@ -101,6 +101,19 @@ consequences, and it is append-only by design — a bad ruling cannot be quietly
 removed, only reversed by a new gate. That is the correct trade and it should be
 a conscious one.
 
+*How this is honoured, and where it was broken.* Every append-only table
+refuses UPDATE and DELETE, and an insert that would replace a row through its
+declared key (migration 0007) or through its hidden rowid (0010), for any
+writer, whether or not it enables recursive triggers. Until 0010 an
+`INSERT OR REPLACE` naming an existing rowid with a new key deleted the row
+under it, so two statements turned an approval into a refusal and `doctor`
+passed (independent re-review R1). `doctor` now also checks that every terminal
+row matches the closing audit event written beside it, and export refuses a
+record whose two disagree, so a ruling rewritten while a guard was missing is
+reported. A process that drops the guards and rewrites both rows together is a
+hostile same-OS-user process (out of scope below); only an earlier export or
+backup shows that.
+
 **Decay and delivery checks are commands.** A gate that ships a `check` ships
 executable text. Anyone who can write a gate can propose a command that a later
 operator or process runs. Checks must never run automatically on write, never
