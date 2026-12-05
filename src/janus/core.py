@@ -355,12 +355,26 @@ def verify_binding(kind: str, locator: str, expected: str) -> tuple[bool | None,
     return matches, sentence
 
 
+# An inline text binding keeps the SHA-256 of the text and never the text:
+# Janus does not store the artifact under decision (AGENTS.md). So nothing
+# Janus prints can show a human what such a gate would approve, and before
+# re-review R2 `decide` approved it anyway: a gate asking to publish "no data
+# migration" approved text announcing one. An approval of a text-bound gate
+# therefore carries the digest of the text the approver was given; the CLI
+# takes the text itself (--expect-text, --expect-text-file) or its digest
+# (--expect-sha256) and refuses anything else.
+TEXT_KEPT_AS_DIGEST = (
+    "inline text — Janus keeps its SHA-256, not the text, so there is nothing "
+    "live to re-check"
+)
+
+
 def _verify_binding(
     kind: str, locator: str, expected: str
 ) -> tuple[bool | None, str, str | None]:
     """`verify_binding`, plus the live digest when Janus could read one."""
     if kind == "text":
-        return None, "inline text binding — nothing live to re-check", None
+        return None, TEXT_KEPT_AS_DIGEST, None
     if kind not in {"file", "git"}:
         return None, f"unknown binding kind {kind!r}", None
     try:
@@ -1602,13 +1616,22 @@ def close_gate(
     `checked_sha256` is the live digest the caller already compared with the
     binding and showed the human. When it is given, the ruling records exactly
     those bytes, and is refused, leaving the gate open, if the artifact no
-    longer has them when the ruling is written.
+    longer has them when the ruling is written. An approval of a gate bound to
+    inline text requires it: Janus keeps no copy of the text, so the caller
+    must pass the digest of the text the approver was given.
     """
     if state not in TERMINAL_STATES:
         raise JanusError(f"state must be one of {', '.join(TERMINAL_STATES)}")
     gate = get_gate(conn, gate_id)
     if gate is None:
         raise JanusError(f"no such gate: {gate_id}")
+    if (state == "approved" and gate["ruling"] is None
+            and gate["binding_kind"] == "text" and checked_sha256 is None):
+        raise JanusError(
+            f"cannot record approved: gate {gate_id} is bound to inline text, and "
+            "Janus keeps only its SHA-256, so an approval must carry the digest of "
+            "the text the approver was given (checked_sha256). The gate remains open."
+        )
     if checked_sha256 is not None:
         if not (state in RULED_STATES and gate["binding_sha256"]):
             raise JanusError(

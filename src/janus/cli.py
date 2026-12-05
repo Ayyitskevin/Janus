@@ -183,18 +183,24 @@ def cmd_raise(a, conn) -> int:
             recorded["effective_delivery_check"] if recorded else a.delivery_check,
             file=sys.stderr if a.quiet or a.json else sys.stdout,
         )
-        _binding_advice(recorded["binding_sha256"] if recorded else binding,
+        _binding_advice(recorded["binding_kind"] if recorded else
+                        (binding.kind if binding else None),
                         file=sys.stderr if a.quiet or a.json else sys.stdout)
     return 0
 
 
-def _binding_advice(binding, *, file) -> None:
+def _binding_advice(kind: str | None, *, file) -> None:
     # Same moment, same reason as the advice below: an unbound ruling binds no
     # bytes, and nothing later can attach the ones that were meant (U7).
-    if not binding:
+    if not kind:
         print("  no binding — a ruling on this gate will bind no bytes, so nothing ties "
               "it to\n              what the consumer acts on. --bind-kind file|git|text "
               "--bind <path | repo@rev | text>.", file=file)
+    elif kind == "text":
+        # Janus keeps the digest, never the text, and an approval needs the text.
+        print("  text binding — Janus keeps only the text's SHA-256. Whoever approves must "
+              "give the\n              exact text (decide --expect-text), so hand it to "
+              "them with the gate, or bind a file.", file=file)
 
 
 def _raise_advice(decay_check, delivery_check, *, file) -> None:
@@ -337,6 +343,9 @@ def cmd_show(a, conn) -> int:
             print(f"            current {basis}-time bytes match — {sentence}")
         elif check.status == "cannot_verify":
             print(f"            {sentence}")
+            if raw["binding_kind"] == "text" and raw["state"] == "open":
+                print("            to approve, give the exact text you reviewed: "
+                      "decide --expect-text or --expect-text-file")
         else:
             when = "THE RULING" if basis == "ruling" else "THE GATE WAS RAISED"
             print(f"            BINDING CHANGED SINCE {when} — {sentence}")
@@ -953,10 +962,24 @@ def _close(a, conn, state: str, reason: str) -> int:
     if g is None:
         raise JanusError(f"no such gate: {a.gate_id}")
     expected = getattr(a, "expect_sha256", None)
+    presented = _presented_text(a, g)
     reviewed = None
     if expected is not None:
         expected = expected.strip().lower()
         reviewed = _reviewed_digests(g, expected)
+    elif presented is not None:
+        reviewed = {hashlib.sha256(presented).hexdigest()}
+    if state == "approved" and g["binding_kind"] == "text" and reviewed is None:
+        # Janus keeps the text's digest and never the text, so nothing it can
+        # print shows what this approval would approve (re-review R2).
+        raise JanusError(
+            f"gate {a.gate_id} is bound to inline text, and Janus keeps only its "
+            "SHA-256, not the text, so it cannot show you what you would approve. "
+            "Approve with the exact text you reviewed: --expect-text '<text>', or "
+            "--expect-text-file PATH (- reads stdin); or with its SHA-256: "
+            "--expect-sha256 <digest>. Janus refuses unless it is the bound text, so "
+            "ask whoever raised the gate for it. The gate remains open."
+        )
     # Warn BEFORE writing when the bytes drifted — the human should know what
     # they are actually ruling on. The artifact is read ONCE here, and that
     # digest is the one compared, shown and recorded; core.close_gate refuses
@@ -987,6 +1010,8 @@ def _close(a, conn, state: str, reason: str) -> int:
                 "A ruling must record the bytes ruled on. Restore the artifact, "
                 "or supersede and re-raise the gate with a readable binding."
             ) from e
+        if reviewed is not None and checked not in reviewed and presented is not None:
+            raise JanusError(_text_mismatch(g, presented))
         if reviewed is not None and checked not in reviewed:
             rev = core.git_locator(g["binding_locator"])[1] if g["binding_kind"] == "git" else ""
             live = (f"bound commit {rev[:12]}" if re.fullmatch(r"[0-9a-f]{40,64}", rev)
@@ -1026,6 +1051,8 @@ def _close(a, conn, state: str, reason: str) -> int:
     print(f"{a.gate_id} is now {g['state']} (by {_shown(actor)})")
     if g["ruling"] and g["ruling"]["bound_sha256"]:
         print(f"  ruled on bytes @ {g['ruling']['bound_sha256'][:16]}")
+    if presented is not None:
+        _print_presented_text(presented)
     print("  " + _closing_note(g, actor))
     if state in core.RULED_STATES and core.relaying_seat(actor):
         print("  relayed rulings are not labels; policy evaluation will not learn "
@@ -1034,6 +1061,72 @@ def _close(a, conn, state: str, reason: str) -> int:
         print("  no structured feedback recorded; future policy evaluation cannot "
               "learn from this ruling")
     return 0
+
+
+def _presented_text(a, g: dict) -> bytes | None:
+    """The bytes given with --expect-text or --expect-text-file, or None.
+
+    The text is hashed exactly as given, byte for byte, as `raise` hashed it.
+    """
+    text = getattr(a, "expect_text", None)
+    path = getattr(a, "expect_text_file", None)
+    if text is None and path is None:
+        return None
+    if g["binding_kind"] != "text":
+        flag = "--expect-text" if text is not None else "--expect-text-file"
+        if g["binding_kind"]:
+            raise JanusError(
+                f"{flag} is for a gate bound to inline text; gate {g['id']} is bound to "
+                f"{g['binding_kind']} bytes. Pass --expect-sha256 with the digest you "
+                "reviewed. The gate remains open."
+            )
+        raise JanusError(
+            f"{flag} is for a gate bound to inline text; gate {g['id']} has no "
+            "binding, so there is no text to compare. The gate remains open."
+        )
+    if text is not None:
+        return text.encode("utf-8", "surrogateescape")
+    try:
+        if path == "-":
+            return sys.stdin.buffer.read()
+        return Path(path).expanduser().read_bytes()
+    except OSError as e:
+        raise JanusError(
+            f"cannot read --expect-text-file {_shown(path)}: {e.strerror or e}. "
+            "The gate remains open."
+        ) from e
+
+
+def _text_mismatch(g: dict, presented: bytes) -> str:
+    """Why the given text was refused, naming a line-break difference when it is one."""
+    bound = g["binding_sha256"]
+    near = ""
+    for variant, words in ((presented.rstrip(b"\r\n"), "without the line break at its end"),
+                           (presented + b"\n", "with a line break added at its end")):
+        if variant != presented and hashlib.sha256(variant).hexdigest() == bound:
+            near = (f" It would match {words}: the text is compared byte for byte, "
+                    "exactly as it was bound.")
+            break
+    return (
+        f"refusing to rule: the text you gave is not the text gate {g['id']} is bound "
+        f"to (given {hashlib.sha256(presented).hexdigest()[:16]}, bound "
+        f"{bound[:16]}).{near} The gate remains open."
+    )
+
+
+_TEXT_SHOWN_LINES = 20
+
+
+def _print_presented_text(presented: bytes) -> None:
+    """Show, with the ruling, the bound text exactly as the approver gave it."""
+    lines = presented.decode("utf-8", "replace").split("\n")
+    if len(lines) > 1 and lines[-1] == "":
+        lines.pop()
+    print(f"  the bound text, as you gave it ({len(presented)} bytes):")
+    for line in lines[:_TEXT_SHOWN_LINES]:
+        print(f"    | {_shown(line)}")
+    if len(lines) > _TEXT_SHOWN_LINES:
+        print(f"    … {len(lines) - _TEXT_SHOWN_LINES} more line(s), all hashed and compared")
 
 
 def _refuse_malformed_close(a, conn, state: str) -> None:
@@ -2161,13 +2254,28 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--yes", action="store_true",
                    help="accepted for compatibility; it does not confirm drifted bytes "
                         "(use --expect-sha256 or --accept-drift)")
-    d.add_argument(
+    reviewed = d.add_mutually_exclusive_group()
+    reviewed.add_argument(
         "--expect-sha256",
         metavar="DIGEST",
-        help="the bound bytes you reviewed: a file's SHA-256 (what sha256sum prints), "
-             "or for a git binding the full commit id (its binding digest, the SHA-256 "
-             "of the commit id's hex text, also works). Refuses unless the artifact "
-             "still has them; a match also confirms bytes that drifted since raise",
+        help="the bound bytes you reviewed: a file's or text's SHA-256 (what sha256sum "
+             "prints), or for a git binding the full commit id (its binding digest, the "
+             "SHA-256 of the commit id's hex text, also works). Refuses unless the "
+             "artifact still has them; a match also confirms bytes that drifted since raise",
+    )
+    reviewed.add_argument(
+        "--expect-text",
+        metavar="TEXT",
+        help="for a gate bound to inline text: the exact text you reviewed. Janus keeps "
+             "only the text's digest, so approving such a gate needs this, "
+             "--expect-text-file or --expect-sha256; Janus refuses unless it is the "
+             "bound text, byte for byte, and prints it with the ruling",
+    )
+    reviewed.add_argument(
+        "--expect-text-file",
+        metavar="PATH",
+        help="--expect-text, read from PATH (- reads stdin). A line break at the end "
+             "of the file is part of the text",
     )
     d.add_argument(
         "--accept-drift",

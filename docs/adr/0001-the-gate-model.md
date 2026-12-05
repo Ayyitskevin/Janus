@@ -82,6 +82,13 @@ A ruling approves specific bytes. `sha256` is computed over the artifact
 content, and the ruling stores the digest observed at ruling time. A consumer
 must re-verify that digest against the live artifact before acting.
 
+*Implementation note (2026-12-05):* an inline `text` binding stores the
+SHA-256 of the text and not the text, since Janus never stores the artifact
+under decision. No Janus surface can show such a gate's bytes, so an approval
+must be given the text, or its digest, by the approver. Janus refuses an
+approval that is not given the bound text (independent re-review R2). A file
+binding stays the way to let anyone re-read the bytes later.
+
 Janus records the binding. Janus does not enforce it. Enforcement in Janus would
 put it in the permission path, which is the one place it must never be — an
 approval record is evidence that a human ruled, and evidence does not confer
