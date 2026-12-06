@@ -85,8 +85,9 @@ must re-verify that digest against the live artifact before acting.
 *Implementation note (2026-12-05):* an inline `text` binding stores the
 SHA-256 of the text and not the text, since Janus never stores the artifact
 under decision. No Janus surface can show such a gate's bytes, so an approval
-must be given the text, or its digest, by the approver. Janus refuses an
-approval that is not given the bound text (independent re-review R2). A file
+must be given the text itself by the approver; the digest is printed by Janus,
+so it proves nothing. Janus refuses an approval that is not given the bound
+text (independent re-review R2). A file
 binding stays the way to let anyone re-read the bytes later.
 
 Janus records the binding. Janus does not enforce it. Enforcement in Janus would

@@ -2601,7 +2601,7 @@ def test_doctor_does_not_call_inline_text_unverifiable(tmp_path):
     g = _gate(conn, question="inline binding", binding=binding)
     # Janus keeps no copy of the text, so an approval names the text it was given.
     core.close_gate(conn, g, state="approved", reason="these bytes", actor="kevin",
-                    checked_sha256=binding.sha256)
+                    presented_text=b"the exact proposal")
 
     r = _cli(db, "doctor")
     assert r.returncode == 0, r.stdout

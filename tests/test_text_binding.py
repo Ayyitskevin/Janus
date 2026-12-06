@@ -87,13 +87,27 @@ def test_the_bound_text_approves_and_is_printed_with_the_ruling(ledger, capsys):
     assert gate["ruling"]["bound_sha256"] == hashlib.sha256(BOUND.encode()).hexdigest()
 
 
-def test_the_digest_of_the_bound_text_approves(ledger, capsys):
+def test_the_digest_janus_prints_cannot_approve_text(ledger, capsys):
+    """Adversarial review F3: `show --json` prints the bound digest, so passing
+    it back to --expect-sha256 approved text nobody had read."""
     db, gid = ledger
-    digest = hashlib.sha256(BOUND.encode()).hexdigest()
+    rc, out, _ = _run(db, capsys, "show", gid, "--json")
+    digest = json.loads(out)["binding_sha256"]
     rc, _, err = _run(db, capsys, "decide", gid, "--approve", "--reason", "ok",
                       "--expect-sha256", digest)
+    assert rc == 2
+    assert "--expect-sha256 cannot approve gate" in err
+    assert "proves nothing about what you read" in err
+    assert _gate(db, gid)["state"] == "open"
+
+
+def test_a_refusal_may_still_name_the_digest(ledger, capsys):
+    db, gid = ledger
+    digest = hashlib.sha256(BOUND.encode()).hexdigest()
+    rc, _, err = _run(db, capsys, "decide", gid, "--refuse", "--reason", "not this",
+                      "--expect-sha256", digest)
     assert rc == 0, err
-    assert _gate(db, gid)["state"] == "approved"
+    assert _gate(db, gid)["state"] == "refused"
 
 
 def test_a_text_file_approves_and_a_trailing_line_break_is_named(ledger, capsys, tmp_path):
@@ -175,23 +189,48 @@ def test_raise_tells_the_raiser_to_hand_over_the_text(tmp_path, capsys, monkeypa
     assert "text binding — Janus keeps only the text's SHA-256" in err
 
 
-def test_the_core_refuses_a_text_approval_without_a_digest(tmp_path):
-    """Every caller, not only the CLI, must say which text the approver had."""
+def test_the_core_approves_text_only_when_given_the_text(tmp_path):
+    """Every caller, not only the CLI, must give the text the approver had; the
+    digest alone is in the ledger for anyone to copy."""
     with closing(core.connect(tmp_path / "janus.db")) as conn:
         gid = core.raise_gate(conn, question="Ship it?", kind="authority", decay="x",
                               consumer="ops", actor="tester",
                               binding=core.resolve_binding("text", BOUND))
-        with pytest.raises(core.JanusError, match="an approval must carry the digest"):
-            core.close_gate(conn, gid, state="approved", reason="ok", actor="tester")
-        assert core.get_gate(conn, gid)["state"] == "open"
-
-        wrong = hashlib.sha256(SHOWN.encode()).hexdigest()
-        with pytest.raises(core.JanusError, match="changed after it was checked"):
+        digest = core.get_gate(conn, gid)["binding_sha256"]
+        for checked in (None, digest):
+            with pytest.raises(core.JanusError, match="must carry the text itself"):
+                core.close_gate(conn, gid, state="approved", reason="ok", actor="tester",
+                                checked_sha256=checked)
+        with pytest.raises(core.JanusError, match="the text given is not the text"):
             core.close_gate(conn, gid, state="approved", reason="ok", actor="tester",
-                            checked_sha256=wrong)
+                            presented_text=SHOWN.encode())
         assert core.get_gate(conn, gid)["state"] == "open"
 
-        right = hashlib.sha256(BOUND.encode()).hexdigest()
         gate = core.close_gate(conn, gid, state="approved", reason="ok", actor="tester",
-                               checked_sha256=right)
-        assert gate["ruling"]["bound_sha256"] == right
+                               presented_text=BOUND.encode())
+        assert gate["ruling"]["bound_sha256"] == digest
+
+
+def test_invisible_characters_in_the_text_are_shown(tmp_path, capsys, monkeypatch):
+    """Adversarial review F6: zero-width and tag characters printed as nothing."""
+    monkeypatch.delenv("JANUS_SEAT", raising=False)
+    db = tmp_path / "janus.db"
+    hidden = "No data migration.\u200b\U000e0041"
+    rc, out, err = _run(db, capsys, "raise", "Ship it?", "--kind", "authority",
+                        "--decay", "x", "--consumer", "ops", "--quiet",
+                        "--bind-kind", "text", "--bind", hidden)
+    gid = out.strip()
+    rc, out, err = _run(db, capsys, "decide", gid, "--approve", "--reason", "ok",
+                        "--expect-text", hidden)
+    assert rc == 0, err
+    assert "    | No data migration.\\u200b\\U000e0041" in out
+
+
+@pytest.mark.parametrize("text,why", [
+    ("", "a text binding needs the exact text, and it is empty"),
+    ("a\udcffb", "the text is not valid UTF-8"),
+])
+def test_raise_refuses_text_no_approver_could_give_back(tmp_path, text, why):
+    """Adversarial review F7: empty text bound nothing; invalid UTF-8 crashed."""
+    with pytest.raises(core.JanusError, match=why):
+        core.resolve_binding("text", text)

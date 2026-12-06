@@ -969,16 +969,24 @@ def _close(a, conn, state: str, reason: str) -> int:
         reviewed = _reviewed_digests(g, expected)
     elif presented is not None:
         reviewed = {hashlib.sha256(presented).hexdigest()}
-    if state == "approved" and g["binding_kind"] == "text" and reviewed is None:
+    if state == "approved" and g["binding_kind"] == "text" and presented is None:
         # Janus keeps the text's digest and never the text, so nothing it can
-        # print shows what this approval would approve (re-review R2).
+        # print shows what this approval would approve (re-review R2). The
+        # digest itself is no evidence: `show --json` and every export print it.
+        if expected is not None:
+            raise JanusError(
+                f"--expect-sha256 cannot approve gate {a.gate_id}: it is bound to inline "
+                "text, and Janus prints that text's digest itself (show --json, every "
+                "export), so giving it back proves nothing about what you read. Give "
+                "the text: --expect-text '<text>' or --expect-text-file PATH (- reads "
+                "stdin). The gate remains open."
+            )
         raise JanusError(
             f"gate {a.gate_id} is bound to inline text, and Janus keeps only its "
             "SHA-256, not the text, so it cannot show you what you would approve. "
             "Approve with the exact text you reviewed: --expect-text '<text>', or "
-            "--expect-text-file PATH (- reads stdin); or with its SHA-256: "
-            "--expect-sha256 <digest>. Janus refuses unless it is the bound text, so "
-            "ask whoever raised the gate for it. The gate remains open."
+            "--expect-text-file PATH (- reads stdin). Janus refuses unless it is the "
+            "bound text, so ask whoever raised the gate for it. The gate remains open."
         )
     # Warn BEFORE writing when the bytes drifted — the human should know what
     # they are actually ruling on. The artifact is read ONCE here, and that
@@ -1043,7 +1051,7 @@ def _close(a, conn, state: str, reason: str) -> int:
                         option_id=getattr(a, "option", None),
                         reason_codes=getattr(a, "reason_code", None),
                         counterfactual=getattr(a, "counterfactual", None),
-                        checked_sha256=checked)
+                        checked_sha256=checked, presented_text=presented)
     if getattr(a, "json", False):
         print(_gate_json(conn, g))
         print("  " + _closing_note(g, actor), file=sys.stderr)
@@ -1117,6 +1125,19 @@ def _text_mismatch(g: dict, presented: bytes) -> str:
 _TEXT_SHOWN_LINES = 20
 
 
+def _visible(line: str) -> str:
+    """`_shown`, with every invisible format character escaped as well.
+
+    Zero-width and tag characters print as nothing, so text that looks like
+    "no data migration" can carry more than it shows.
+    """
+    return "".join(
+        (f"\\u{ord(c):04x}" if ord(c) <= 0xFFFF else f"\\U{ord(c):08x}")
+        if unicodedata.category(c) == "Cf" else c
+        for c in _shown(line)
+    )
+
+
 def _print_presented_text(presented: bytes) -> None:
     """Show, with the ruling, the bound text exactly as the approver gave it."""
     lines = presented.decode("utf-8", "replace").split("\n")
@@ -1124,7 +1145,7 @@ def _print_presented_text(presented: bytes) -> None:
         lines.pop()
     print(f"  the bound text, as you gave it ({len(presented)} bytes):")
     for line in lines[:_TEXT_SHOWN_LINES]:
-        print(f"    | {_shown(line)}")
+        print(f"    | {_visible(line)}")
     if len(lines) > _TEXT_SHOWN_LINES:
         print(f"    … {len(lines) - _TEXT_SHOWN_LINES} more line(s), all hashed and compared")
 
@@ -2258,10 +2279,11 @@ def build_parser() -> argparse.ArgumentParser:
     reviewed.add_argument(
         "--expect-sha256",
         metavar="DIGEST",
-        help="the bound bytes you reviewed: a file's or text's SHA-256 (what sha256sum "
-             "prints), or for a git binding the full commit id (its binding digest, the "
-             "SHA-256 of the commit id's hex text, also works). Refuses unless the "
-             "artifact still has them; a match also confirms bytes that drifted since raise",
+        help="the bound bytes you reviewed: a file's SHA-256 (what sha256sum prints), "
+             "or for a git binding the full commit id (its binding digest, the SHA-256 "
+             "of the commit id's hex text, also works). Refuses unless the artifact "
+             "still has them; a match also confirms bytes that drifted since raise. It "
+             "cannot approve inline text, whose digest Janus prints itself: give the text",
     )
     reviewed.add_argument(
         "--expect-text",

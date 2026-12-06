@@ -518,9 +518,10 @@ Janus keeps the text's SHA-256 and never the text, because it does not store
 the artifact under decision. It therefore cannot show anyone what such a gate
 would approve, so approving one needs the text from the approver: `decide
 --approve --expect-text '<text>'`, or `--expect-text-file PATH` (`-` reads
-stdin), or the text's SHA-256 with `--expect-sha256`. Janus refuses unless
-that is the bound text, byte for byte (a line break at the end of a file
-counts), and prints it with the ruling. Raising a text-bound gate reminds the
+stdin). The digest is not enough, because `show --json` and every export print
+it. Janus refuses unless what it is given is the bound text, byte for byte (a
+line break at the end of a file counts), and prints it with the ruling,
+invisible characters escaped. Raising a text-bound gate reminds the
 raiser to hand the approver the text. A refusal needs none of this. The
 board adds one `BINDING NOT HOLDING` line naming every gate on it whose file or
 git binding drifted or cannot be checked, and `list --unmeasured-delivery`
