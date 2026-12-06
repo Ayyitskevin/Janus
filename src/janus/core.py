@@ -332,7 +332,15 @@ def resolve_binding(kind: str | None, locator: str | None) -> Binding | None:
         return Binding(kind, f"{repo_abs}@{sha}", hashlib.sha256(sha.encode()).hexdigest(),
                        requested_rev=None if names_commit else rev)
     if kind == "text":
-        return Binding(kind, "inline", hashlib.sha256(locator.encode()).hexdigest())
+        if locator == "":
+            raise JanusError("cannot bind: a text binding needs the exact text, and it is "
+                             "empty")
+        try:
+            data = locator.encode("utf-8")
+        except UnicodeEncodeError as e:
+            raise JanusError("cannot bind: the text is not valid UTF-8, so no approver "
+                             "could give it back byte for byte") from e
+        return Binding(kind, "inline", hashlib.sha256(data).hexdigest())
     raise JanusError(f"unknown binding kind {kind!r} (file | git | text)")
 
 
@@ -356,12 +364,26 @@ def verify_binding(kind: str, locator: str, expected: str) -> tuple[bool | None,
     return matches, sentence
 
 
+# An inline text binding keeps the SHA-256 of the text and never the text:
+# Janus does not store the artifact under decision (AGENTS.md). So nothing
+# Janus prints can show a human what such a gate would approve, and before
+# re-review R2 `decide` approved it anyway: a gate asking to publish "no data
+# migration" approved text announcing one. An approval of a text-bound gate
+# therefore carries the text the approver was given (close_gate's
+# presented_text; the CLI's --expect-text and --expect-text-file). The digest
+# is not enough: Janus prints it itself, so giving it back proves nothing.
+TEXT_KEPT_AS_DIGEST = (
+    "inline text — Janus keeps its SHA-256, not the text, so there is nothing "
+    "live to re-check"
+)
+
+
 def _verify_binding(
     kind: str, locator: str, expected: str
 ) -> tuple[bool | None, str, str | None]:
     """`verify_binding`, plus the live digest when Janus could read one."""
     if kind == "text":
-        return None, "inline text binding — nothing live to re-check", None
+        return None, TEXT_KEPT_AS_DIGEST, None
     if kind not in {"file", "git"}:
         return None, f"unknown binding kind {kind!r}", None
     try:
@@ -1720,7 +1742,7 @@ def close_gate(
     conn: sqlite3.Connection, gate_id: str, *, state: str, reason: str, actor: str,
     option_id: str | None = None, rebind: bool = True,
     reason_codes: list[str] | None = None, counterfactual: str | None = None,
-    checked_sha256: str | None = None,
+    checked_sha256: str | None = None, presented_text: bytes | None = None,
 ) -> dict:
     """Write the one terminal event. The UNIQUE PK on rulings enforces 'never both'.
 
@@ -1728,12 +1750,38 @@ def close_gate(
     binding and showed the human. When it is given, the ruling records exactly
     those bytes, and is refused, leaving the gate open, if the artifact no
     longer has them when the ruling is written.
+
+    `presented_text` is the text the approver was given, for a gate bound to
+    inline text, and an approval of such a gate requires it. Janus keeps no
+    copy of the text, and the digest it keeps is printed by `show --json` and
+    every export, so a caller passing the digest back proves nothing about
+    what anyone read; the text itself can only come from outside Janus.
     """
     if state not in TERMINAL_STATES:
         raise JanusError(f"state must be one of {', '.join(TERMINAL_STATES)}")
     gate = get_gate(conn, gate_id)
     if gate is None:
         raise JanusError(f"no such gate: {gate_id}")
+    if presented_text is not None and gate["ruling"] is None:
+        if gate["binding_kind"] != "text":
+            raise JanusError(
+                f"presented text is for a gate bound to inline text; gate {gate_id} is "
+                "not. The gate remains open."
+            )
+        if hashlib.sha256(presented_text).hexdigest() != gate["binding_sha256"]:
+            raise JanusError(
+                f"cannot record {state}: the text given is not the text gate {gate_id} "
+                "is bound to. The gate remains open."
+            )
+        checked_sha256 = gate["binding_sha256"]
+    if (state == "approved" and gate["ruling"] is None
+            and gate["binding_kind"] == "text" and presented_text is None):
+        raise JanusError(
+            f"cannot record approved: gate {gate_id} is bound to inline text, and "
+            "Janus keeps only its SHA-256, which anyone can read back from the ledger, "
+            "so an approval must carry the text itself (presented_text). The gate "
+            "remains open."
+        )
     if checked_sha256 is not None:
         if not (state in RULED_STATES and gate["binding_sha256"]):
             raise JanusError(

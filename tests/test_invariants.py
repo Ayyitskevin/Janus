@@ -2597,9 +2597,11 @@ def test_doctor_does_not_call_inline_text_unverifiable(tmp_path):
     """Inline text is self-contained; there is no external read to retry."""
     db = tmp_path / "d.db"
     conn = core.connect(db)
-    g = _gate(conn, question="inline binding",
-              binding=core.resolve_binding("text", "the exact proposal"))
-    core.close_gate(conn, g, state="approved", reason="these bytes", actor="kevin")
+    binding = core.resolve_binding("text", "the exact proposal")
+    g = _gate(conn, question="inline binding", binding=binding)
+    # Janus keeps no copy of the text, so an approval names the text it was given.
+    core.close_gate(conn, g, state="approved", reason="these bytes", actor="kevin",
+                    presented_text=b"the exact proposal")
 
     r = _cli(db, "doctor")
     assert r.returncode == 0, r.stdout
@@ -2651,13 +2653,15 @@ def test_ruling_on_an_unverifiable_binding_is_refused(tmp_path, decision):
 
 
 def test_inline_text_binding_can_still_be_ruled_on(tmp_path):
-    """Inline text has no external artifact that can disappear between reads."""
+    """Inline text has no external artifact that can disappear between reads.
+    Janus keeps only its digest, so the approver gives the text (re-review R2)."""
     db = tmp_path / "d.db"
     conn = core.connect(db)
     g = _gate(conn, question="rule on these inline bytes",
               binding=core.resolve_binding("text", "the exact proposal"))
 
-    r = _cli(db, "decide", g, "--approve", "--reason", "these bytes are right")
+    r = _cli(db, "decide", g, "--approve", "--reason", "these bytes are right",
+             "--expect-text", "the exact proposal")
     assert r.returncode == 0, r.stderr
     gate = core.get_gate(core.connect(db), g)
     assert gate["state"] == "approved"
