@@ -19,6 +19,7 @@ import sqlite3
 import stat
 import subprocess
 import uuid
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1121,6 +1122,130 @@ def trigger_findings(conn: sqlite3.Connection) -> list[str]:
         f"trigger {name} is not created by any applied migration"
         for name in sorted(set(present) - set(expected))
     ]
+    return findings
+
+
+_INDEX_STATEMENT = re.compile(
+    r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s+ON\s+[^;]*",
+    re.IGNORECASE,
+)
+
+
+def index_findings(conn: sqlite3.Connection) -> list[str]:
+    """Indexes that differ from the packaged migrations'.
+
+    A UNIQUE index a writer adds gives a REPLACE a conflict that deletes a row
+    with no trigger firing; 0010 refuses every insert into a table while it
+    carries one, and this names it. Indexes SQLite creates for a table's own
+    constraints (no SQL text) are not listed.
+    """
+    applied = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
+    expected: dict[str, str] = {}
+    for f in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        if f.stem in applied:
+            # Comments and trigger bodies quote index text; only statements count.
+            text = _TRIGGER_STATEMENT.sub(" ", re.sub(r"--[^\n]*", " ", f.read_text()))
+            for match in _INDEX_STATEMENT.finditer(text):
+                expected[match.group(1)] = _normalized_sql(match.group(0))
+    present = {
+        r["name"]: (r["tbl_name"], _normalized_sql(r["sql"]))
+        for r in conn.execute(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index'"
+            " AND sql IS NOT NULL")
+    }
+    findings = [f"index {name} is missing" for name in sorted(set(expected) - set(present))]
+    findings += [
+        f"index {_inert(name)} on {_inert(present[name][0])} differs from its migration"
+        for name in sorted(set(expected) & set(present))
+        if expected[name] != present[name][1]
+    ]
+    findings += [
+        f"index {_inert(name)} on {_inert(present[name][0])} is not created by any "
+        "applied migration; Janus refuses writes to that table until it is dropped"
+        for name in sorted(set(present) - set(expected))
+    ]
+    return findings
+
+
+_ROWID_TABLES = ("gates", "gate_options", "rulings", "schema_migrations",
+                 "audit_events", "observations", "check_revisions")
+
+
+def rowid_findings(conn: sqlite3.Connection) -> list[str]:
+    """Rows stored below rowid 1, which SQLite never assigns and 0010 refuses.
+
+    Only a writer that named the rowid before 0010 can have put one there.
+    """
+    findings = []
+    for table in _ROWID_TABLES:
+        count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE rowid < 1").fetchone()[0]
+        if count:
+            findings.append(f"{table} holds {count} row(s) below rowid 1, which no Janus "
+                            "writer stores")
+    return findings
+
+
+def closing_disagreement(
+    terminal: tuple[str, str, str] | None,
+    events: Iterable[tuple[str, str, str | None]],
+) -> str | None:
+    """Why a gate's terminal row and its audit log disagree, or None.
+
+    `terminal` is the row's (state, actor, reason), None for an open gate;
+    `events` are the gate's audit events as (verb, actor, detail). Every
+    writer since the first release has written the terminal row and one audit
+    event with verb = state, the same actor and detail = reason[:120], in one
+    transaction (close_gate). A row rewritten after that — the REPLACE of
+    independent re-review R1 turned an approval into a refusal — no longer
+    matches the event beside it, so `doctor` and the exporter both refuse to
+    vouch for it. It compares what the audit event records: state, actor and
+    the first 120 characters of the reason, not an option or a digest. A
+    rewrite of both rows together is not caught here; only an earlier export
+    or backup shows it.
+    """
+    closing = [event for event in events if event[0] in TERMINAL_STATES]
+    if terminal is None:
+        if closing:
+            return f"it is open, but its audit log records it {closing[0][0]}"
+        return None
+    state, actor, reason = terminal
+    if not closing:
+        return f"its {state} row has no closing audit event"
+    if len(closing) > 1:
+        return f"its audit log records {len(closing)} closing events, not one"
+    verb, by, detail = closing[0]
+    if verb != state:
+        return f"its terminal row says {state}, its closing audit event says {verb}"
+    if by != actor:
+        return f"its {state} row and its closing audit event name different actors"
+    if detail != reason[:120]:
+        return f"its {state} row and its closing audit event give different reasons"
+    return None
+
+
+def closing_findings(conn: sqlite3.Connection) -> list[str]:
+    """Gates whose terminal row disagrees with its closing audit event."""
+    terminal: dict[str, tuple[str, str, str]] = {
+        r["gate_id"]: (r["state"], r["ruled_by"], r["reason"])
+        for r in conn.execute("SELECT gate_id, state, ruled_by, reason FROM rulings")
+    }
+    events: dict[str, list[tuple[str, str, str | None]]] = {}
+    marks = ",".join("?" for _ in TERMINAL_STATES)
+    for r in conn.execute(
+        f"SELECT gate_id, verb, actor, detail FROM audit_events WHERE verb IN ({marks})"
+        " AND gate_id IS NOT NULL ORDER BY id", TERMINAL_STATES,
+    ):
+        events.setdefault(r["gate_id"], []).append((r["verb"], r["actor"], r["detail"]))
+    gates = {r["id"] for r in conn.execute("SELECT id FROM gates")}
+    findings = []
+    for gate_id in sorted(set(terminal) | set(events)):
+        if gate_id not in gates:
+            findings.append(f"{_inert(gate_id)} — a terminal row or closing event "
+                            "names a gate that does not exist")
+            continue
+        why = closing_disagreement(terminal.get(gate_id), events.get(gate_id, []))
+        if why is not None:
+            findings.append(f"{_inert(gate_id)} — {why}")
     return findings
 
 

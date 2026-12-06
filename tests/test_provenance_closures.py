@@ -152,14 +152,21 @@ def test_the_migration_refuses_an_option_on_anything_but_an_approval_for_every_w
         assert core.trigger_findings(conn) == []
 
 
+def _as_janus_wrote_it(conn, gid: str, state: str, actor: str, reason: str,
+                       option_id: str | None = None) -> None:
+    """A terminal row and its closing audit event, as every Janus writer stored them."""
+    conn.execute(
+        "INSERT INTO rulings (gate_id, state, ruled_at, ruled_by, reason, option_id)"
+        " VALUES (?, ?, ?, ?, ?, ?)", (gid, state, core.now(), actor, reason, option_id))
+    core.audit(conn, actor, state, gid, reason[:120])
+
+
 def _legacy_refusal_with_option(db: Path) -> str:
     """A refused ruling naming an option, as a writer from before 0009 stored it."""
     with closing(core.connect(db)) as conn:
         gid = _gate(conn, options=OPTIONS)
         conn.execute("DROP TRIGGER IF EXISTS ruling_option_only_on_approval")
-        conn.execute(
-            "INSERT INTO rulings (gate_id, state, ruled_at, ruled_by, reason, option_id)"
-            " VALUES (?, 'refused', ?, ?, 'neither; rethink', 'split')", (gid, core.now(), ME))
+        _as_janus_wrote_it(conn, gid, "refused", ME, "neither; rethink", option_id="split")
         conn.commit()
     return gid
 
@@ -198,15 +205,13 @@ def test_upgrading_a_ledger_keeps_a_legacy_refusal_readable(tmp_path, monkeypatc
     monkeypatch.setattr(core, "MIGRATIONS_DIR", before)
     with closing(core.connect(db)) as conn:
         gid = _gate(conn, options=OPTIONS)
-        conn.execute(
-            "INSERT INTO rulings (gate_id, state, ruled_at, ruled_by, reason, option_id)"
-            " VALUES (?, 'refused', ?, ?, 'neither', 'split')", (gid, core.now(), ME))
+        _as_janus_wrote_it(conn, gid, "refused", ME, "neither", option_id="split")
         conn.commit()
     monkeypatch.setattr(core, "MIGRATIONS_DIR", real)
 
     with closing(core.connect(db)) as conn:
         versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations")]
-        assert versions[-1].startswith("0009_")
+        assert "0009_only_approvals_name_an_option" in versions
         assert core.get_gate(conn, gid)["ruling"]["option_id"] == "split"
         assert core.trigger_findings(conn) == []
 
@@ -254,10 +259,7 @@ def test_the_v1_receipt_names_the_actor_and_whether_a_seat_relayed_it(ledger, ca
 def test_the_receipt_actor_is_quoted_inert(ledger, capsys):
     with closing(core.connect(ledger)) as conn:
         gid = _gate(conn)
-        conn.execute(
-            "INSERT INTO rulings (gate_id, state, ruled_at, ruled_by, reason)"
-            " VALUES (?, 'approved', ?, ?, 'foreign writer')",
-            (gid, core.now(), "kevin+codex\x1b[2J"))
+        _as_janus_wrote_it(conn, gid, "approved", "kevin+codex\x1b[2J", "foreign writer")
         conn.commit()
     path = ledger.parent / "decision.json"
     path.write_bytes(stable_export.export_gates(ledger, gid))

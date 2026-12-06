@@ -276,6 +276,7 @@ def test_end_to_end_bundle_is_private_exact_and_non_deploying(tmp_path):
         "0007_insert_conflicts_refused",
         "0008_migration_history_append_only",
         "0009_only_approvals_name_an_option",
+        "0010_replace_refused_by_any_key",
     ]
     assert manifest["rehearsal"]["candidate"]["packaged_migrations"] == [
         "0001_initial",
@@ -287,6 +288,7 @@ def test_end_to_end_bundle_is_private_exact_and_non_deploying(tmp_path):
         "0007_insert_conflicts_refused",
         "0008_migration_history_append_only",
         "0009_only_approvals_name_an_option",
+        "0010_replace_refused_by_any_key",
     ]
     assert manifest["rehearsal"]["rollback"]["packaged_migrations"] == [
         "0001_initial",

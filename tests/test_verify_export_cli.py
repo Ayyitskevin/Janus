@@ -23,6 +23,17 @@ RAISED_SHA = "1" * 64
 RULED_SHA = "2" * 64
 
 
+def _reclose(record, state):
+    """Keep the record's closing audit event in step with its terminal event:
+    Janus writes the two together, and the verifier refuses a record whose
+    two disagree."""
+    closing = [e for e in record["audit_events"] if e["verb"] in core.TERMINAL_STATES]
+    if state == "open":
+        record["audit_events"] = [e for e in record["audit_events"] if e not in closing]
+    for event in closing:
+        event["verb"] = state
+
+
 def _rehash(envelope, *, records=True):
     document = envelope["document"]
     if records:
@@ -204,6 +215,7 @@ def test_matching_file_preserves_refusal(verify):
     event = record["terminal_event"]
     record["state"] = event["state"] = "refused"
     event["option_id"] = None
+    _reclose(record, "refused")
     raw = _rehash(artifact)
     expected = verify_export_receipt(raw)
     assert expected["decision"]["state"] == "refused"
@@ -283,6 +295,7 @@ def test_no_selection_or_binding_evidence_is_inferred(verify, state, status):
         event["binding_evidence"] = {"status": status, "sha256": None}
         if state == "superseded":
             event.update(state=state, type="non_ruling_closure", option_id=None)
+    _reclose(record, state)
     raw = _rehash(artifact)
     rc, output = verify("--json", raw=raw)
     assert rc == 0
