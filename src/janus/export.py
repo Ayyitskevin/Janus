@@ -749,6 +749,15 @@ def _validate_record(record: dict[str, Any], path: str, fmt: _Format) -> tuple[s
         raise JanusError(f"cannot verify export: {path}.audit_events must be an array")
     for index, event in enumerate(audit_events):
         _validate_audit_event(event, f"{path}.audit_events[{index}]")
+    # The terminal event and the closing audit event are written together, so a
+    # record whose two disagree carries a rewritten row (re-review R1).
+    why = core.closing_disagreement(
+        None if terminal_event is None else (
+            terminal_event["state"], terminal_event["actor"], terminal_event["reason"]),
+        ((event["verb"], event["actor"], event["detail"]) for event in audit_events),
+    )
+    if why is not None:
+        raise JanusError(f"cannot verify export: {path}: {why}")
     return record["raised_at"], gate_id
 
 

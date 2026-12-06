@@ -136,6 +136,13 @@ without changing any export document.
 - Unknown envelope, document, or record schemas are incompatible.
 - Missing or additional members in any v1 object are incompatible.
 - Unknown gate states and binding kinds are incompatible; they never default.
+- A record's terminal event and its closing audit event (the one whose `verb`
+  is a terminal state) are written together, so a record whose two disagree
+  carries a rewritten row and is incompatible: no closing event, more than
+  one, a different state or actor, or a `detail` that is not the first 120
+  characters of the reason. An open record with a closing audit event is
+  incompatible too. The exporter refuses to emit such a record, and the
+  verifier refuses one even when its digests are resealed.
 - Verification stops on a document or record digest mismatch.
 
 "Read-only" describes logical ledger content: export creates no main database,

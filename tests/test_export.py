@@ -359,6 +359,8 @@ def test_a_bound_ruling_with_no_digest_is_explicitly_invalid(tmp_path: Path):
         "VALUES (?, 'approved', ?, 'legacy', 'old invalid row', NULL)",
         (gate_id, core.now()),
     )
+    # Every writer stored the closing audit event beside the terminal row.
+    core.audit(conn, "legacy", "approved", gate_id, "old invalid row")
     conn.commit()
     conn.close()
 
