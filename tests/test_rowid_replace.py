@@ -282,3 +282,138 @@ def test_verify_export_refuses_a_terminal_event_its_log_contradicts(tmp_path):
 ])
 def test_closing_disagreement(terminal, events, why):
     assert core.closing_disagreement(terminal, events) == why
+
+
+# ------------------------------- an index the writer adds (adversarial F1) --
+def _index_attack(conn, table: str, gid: str) -> tuple[str, str, list]:
+    """A UNIQUE index that makes a fresh row collide with gid's, and that row."""
+    if table == "rulings":
+        index = f"ON rulings(ruled_by) WHERE gate_id IN ('{gid}', 'decoy')"
+        values = {"gate_id": "decoy", "state": "withdrawn", "ruled_at": core.now(),
+                  "ruled_by": "tester", "reason": "taken back"}
+    elif table == "gates":
+        index = f"ON gates(kind) WHERE id IN ('{gid}', 'decoy')"
+        values = _copy(conn, "gates", "id = ?", (gid,), drop=(), id="decoy",
+                       question="Delete the production database?")
+    elif table == "gate_options":
+        index = f"ON gate_options(label) WHERE gate_id IN ('{gid}', 'decoy')"
+        values = _copy(conn, "gate_options", "gate_id = ? AND option_id = 'hold'", (gid,),
+                       drop=(), gate_id="decoy")
+    else:  # audit_events: rewrite the raise event's question text
+        index = f"ON audit_events(gate_id) WHERE gate_id = '{gid}' AND verb = 'raise'"
+        values = _copy(conn, "audit_events", "gate_id = ? AND verb = 'raise'", (gid,),
+                       detail="Delete the production database?")
+    columns, marks = ", ".join(values), ", ".join("?" for _ in values)
+    return (f"CREATE UNIQUE INDEX forged {index}",
+            f"INSERT OR REPLACE INTO {table} ({columns}) VALUES ({marks})",
+            list(values.values()))
+
+
+@pytest.mark.parametrize("table", ["rulings", "gates", "gate_options", "audit_events"])
+def test_a_replace_through_an_added_index_is_refused(tmp_path, table):
+    """The adversarial review's method: a temporary UNIQUE index gave REPLACE a
+    conflict no guard checked, then was dropped, leaving no trace."""
+    db, gid = _ledger(tmp_path)
+    before = _rows(db, table)
+    with closing(_raw(db)) as conn:
+        create, replace, values = _index_attack(conn, table, gid)
+        conn.execute(create)
+        with pytest.raises(sqlite3.DatabaseError, match="carries an index no migration created"):
+            conn.execute(replace, values)
+        conn.rollback()
+        conn.execute("DROP INDEX forged")
+        conn.commit()
+    assert _rows(db, table) == before
+    result = _doctor(db)
+    assert result.returncode == 0, result.stdout
+
+
+def test_doctor_names_an_added_index_and_writes_resume_once_it_is_dropped(tmp_path):
+    db, _ = _ledger(tmp_path)
+    with closing(_raw(db)) as conn:
+        conn.execute("CREATE INDEX speedup ON audit_events(verb)")
+        conn.commit()
+
+    result = _doctor(db)
+    assert result.returncode == 1
+    assert ("indexes     FAILED — index speedup on audit_events is not created by any "
+            "applied migration") in result.stdout
+    with closing(core.connect(db)) as conn, pytest.raises(
+            sqlite3.DatabaseError, match="audit_events carries an index no migration created"):
+        core.raise_gate(conn, question="Ship 1.3?", kind="authority", decay="x",
+                        consumer="ci", actor="tester")
+    refused = subprocess.run(
+        [sys.executable, "-m", "janus.cli", "--db", str(db), "raise", "Ship 1.3?",
+         "--kind", "authority", "--decay", "x", "--consumer", "ci"],
+        capture_output=True, text=True, stdin=subprocess.DEVNULL,
+        env={"PATH": "/usr/bin:/bin", "PYTHONPATH": str(ROOT / "src"),
+             "HOME": str(db.parent), "USER": "tester"},
+    )
+    assert refused.returncode == 2
+    assert "the ledger refused this command, and nothing was recorded" in refused.stderr
+    assert "--request-id" not in refused.stderr and "Traceback" not in refused.stderr
+
+    with closing(_raw(db)) as conn:
+        conn.execute("DROP INDEX speedup")
+        conn.commit()
+    with closing(core.connect(db)) as conn:
+        core.raise_gate(conn, question="Ship 1.3?", kind="authority", decay="x",
+                        consumer="ci", actor="tester")
+    assert _doctor(db).returncode == 0
+
+
+def test_the_expected_indexes_are_exactly_the_migrations(tmp_path):
+    db, _ = _ledger(tmp_path)
+    with closing(core.connect(db)) as conn:
+        assert core.index_findings(conn) == []
+        names = {r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL")}
+    assert names == {"idx_rulings_state", "idx_gates_raised_at", "idx_observations_gate",
+                     "idx_check_revisions_gate"}
+
+
+# -------------------------- a stray closing audit event (adversarial F4) ----
+def test_a_stray_closing_event_is_refused(tmp_path):
+    """One appended closing event used to make every later export fail."""
+    db, gid = _ledger(tmp_path)
+    with closing(core.connect(db)) as conn:
+        open_gid = core.raise_gate(conn, question="Ship 1.3?", kind="authority",
+                                   decay="x", consumer="ci", actor="tester")
+    with closing(_raw(db)) as conn:
+        for gate, verb, actor, detail in (
+            (open_gid, "approved", "tester", "nobody ruled"),  # an open gate
+            (gid, "approved", "tester", "tests pass"),          # a second closing event
+            (gid, "refused", "tester", "tests pass"),
+        ):
+            with pytest.raises(sqlite3.DatabaseError, match="closing audit event is written once"):
+                conn.execute("INSERT INTO audit_events (at, actor, verb, gate_id, detail)"
+                             " VALUES (?, ?, ?, ?, ?)", (core.now(), actor, verb, gate, detail))
+        conn.rollback()
+    stable_export.verify_export(stable_export.export_gates(db))
+    assert _doctor(db).returncode == 0
+
+
+# ----------------------- a row planted below rowid 1 before 0010 (F5) -------
+def test_a_row_planted_below_rowid_one_before_the_upgrade(tmp_path, monkeypatch):
+    before = tmp_path / "migrations-0009"
+    before.mkdir()
+    for path in sorted(core.MIGRATIONS_DIR.glob("*.sql")):
+        if path.name < "0010":
+            shutil.copy(path, before / path.name)
+    real = core.MIGRATIONS_DIR
+    monkeypatch.setattr(core, "MIGRATIONS_DIR", before)
+    db, gid = _ledger(tmp_path)
+    with closing(_raw(db)) as conn:
+        values = _copy(conn, "gates", "id = ?", (gid,), drop=(), id="planted")
+        conn.execute(f"INSERT INTO gates (rowid, {', '.join(values)}) VALUES "
+                     f"(-1, {', '.join('?' for _ in values)})", list(values.values()))
+        conn.commit()
+    monkeypatch.setattr(core, "MIGRATIONS_DIR", real)
+
+    # Ordinary inserts present rowid -1 to the guard; they are not refused.
+    with closing(core.connect(db)) as conn:
+        core.raise_gate(conn, question="Ship 1.3?", kind="authority", decay="x",
+                        consumer="ci", actor="tester")
+    result = _doctor(db)
+    assert result.returncode == 1
+    assert "gates holds 1 row(s) below rowid 1, which no Janus writer stores" in result.stdout

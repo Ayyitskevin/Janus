@@ -1944,6 +1944,15 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
     problems += len(trigger_findings)
     if not trigger_findings:
         print("triggers    match the packaged migrations")
+    # An added UNIQUE index gives a REPLACE a conflict that deletes a row with
+    # no trigger firing, and a row planted below rowid 1 before 0010 makes
+    # every insert into its table read as a REPLACE. Both are printed by name.
+    schema_findings = core.index_findings(conn) + core.rowid_findings(conn)
+    for finding in schema_findings:
+        print(f"indexes     FAILED — {finding}")
+    problems += len(schema_findings)
+    if not schema_findings:
+        print("indexes     match the packaged migrations")
     # Guards refuse a rewrite from now on; they cannot show one made while a
     # guard was missing. A terminal row and its closing audit event are written
     # together, so a rewrite of one of them leaves the pair disagreeing.
@@ -2393,6 +2402,13 @@ def _run(args) -> int:
         if busy is not None:
             return _report_busy(args, busy)
         detail = ascii(str(e))[1:-1]
+        if detail.startswith("janus: "):
+            # A Janus guard refused the write; retrying cannot change that, so
+            # the retry advice would send the caller the wrong way.
+            print(f"janus: the ledger refused this command, and nothing was recorded: "
+                  f"{detail.removeprefix('janus: ')}. Run `janus doctor` to see why.",
+                  file=sys.stderr)
+            return 2
         advice = _before_retrying(args) or "Run `janus doctor` to check the ledger."
         print(f"janus: the ledger could not complete this command: {detail}. {advice}",
               file=sys.stderr)

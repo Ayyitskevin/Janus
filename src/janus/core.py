@@ -1103,6 +1103,66 @@ def trigger_findings(conn: sqlite3.Connection) -> list[str]:
     return findings
 
 
+_INDEX_STATEMENT = re.compile(
+    r"CREATE\s+(?:UNIQUE\s+)?INDEX\s+(?:IF\s+NOT\s+EXISTS\s+)?(\w+)\s+ON\s+[^;]*",
+    re.IGNORECASE,
+)
+
+
+def index_findings(conn: sqlite3.Connection) -> list[str]:
+    """Indexes that differ from the packaged migrations'.
+
+    A UNIQUE index a writer adds gives a REPLACE a conflict that deletes a row
+    with no trigger firing; 0010 refuses every insert into a table while it
+    carries one, and this names it. Indexes SQLite creates for a table's own
+    constraints (no SQL text) are not listed.
+    """
+    applied = {r["version"] for r in conn.execute("SELECT version FROM schema_migrations")}
+    expected: dict[str, str] = {}
+    for f in sorted(MIGRATIONS_DIR.glob("*.sql")):
+        if f.stem in applied:
+            # Comments and trigger bodies quote index text; only statements count.
+            text = _TRIGGER_STATEMENT.sub(" ", re.sub(r"--[^\n]*", " ", f.read_text()))
+            for match in _INDEX_STATEMENT.finditer(text):
+                expected[match.group(1)] = _normalized_sql(match.group(0))
+    present = {
+        r["name"]: (r["tbl_name"], _normalized_sql(r["sql"]))
+        for r in conn.execute(
+            "SELECT name, tbl_name, sql FROM sqlite_master WHERE type = 'index'"
+            " AND sql IS NOT NULL")
+    }
+    findings = [f"index {name} is missing" for name in sorted(set(expected) - set(present))]
+    findings += [
+        f"index {_inert(name)} on {_inert(present[name][0])} differs from its migration"
+        for name in sorted(set(expected) & set(present))
+        if expected[name] != present[name][1]
+    ]
+    findings += [
+        f"index {_inert(name)} on {_inert(present[name][0])} is not created by any "
+        "applied migration; Janus refuses writes to that table until it is dropped"
+        for name in sorted(set(present) - set(expected))
+    ]
+    return findings
+
+
+_ROWID_TABLES = ("gates", "gate_options", "rulings", "schema_migrations",
+                 "audit_events", "observations", "check_revisions")
+
+
+def rowid_findings(conn: sqlite3.Connection) -> list[str]:
+    """Rows stored below rowid 1, which SQLite never assigns and 0010 refuses.
+
+    Only a writer that named the rowid before 0010 can have put one there.
+    """
+    findings = []
+    for table in _ROWID_TABLES:
+        count = conn.execute(f"SELECT COUNT(*) FROM {table} WHERE rowid < 1").fetchone()[0]
+        if count:
+            findings.append(f"{table} holds {count} row(s) below rowid 1, which no Janus "
+                            "writer stores")
+    return findings
+
+
 def closing_disagreement(
     terminal: tuple[str, str, str] | None,
     events: Iterable[tuple[str, str, str | None]],
@@ -1116,8 +1176,10 @@ def closing_disagreement(
     transaction (close_gate). A row rewritten after that — the REPLACE of
     independent re-review R1 turned an approval into a refusal — no longer
     matches the event beside it, so `doctor` and the exporter both refuse to
-    vouch for it. A rewrite of both rows together is not caught here; only an
-    earlier export or backup shows it.
+    vouch for it. It compares what the audit event records: state, actor and
+    the first 120 characters of the reason, not an option or a digest. A
+    rewrite of both rows together is not caught here; only an earlier export
+    or backup shows it.
     """
     closing = [event for event in events if event[0] in TERMINAL_STATES]
     if terminal is None:
