@@ -115,9 +115,14 @@ terminal row it records. `doctor` names an added index and checks that every
 terminal row matches its closing audit event (state, actor and the first 120
 characters of the reason, which is what the event records), and export refuses
 a record whose two disagree, so a ruling rewritten while a guard was missing is
-reported. A process that drops the guards and rewrites both rows together is a
-hostile same-OS-user process (out of scope below); only an earlier export or
-backup shows that.
+reported. `doctor` compares each guard with its migration as SQL, reading
+string literals as SQLite does: it once cut `--` out of a literal too, so a guard
+rewritten never to fire could pass as its packaged text (re-review R3). It also
+reports rows that point at a gate the ledger does not hold, which Janus, with
+foreign keys on since its first release, never writes. A process that drops a
+guard and recreates it exactly after editing rows, or rewrites both rows of a
+ruling together, is a hostile same-OS-user process (out of scope below); only
+an earlier export or backup shows that.
 
 **Decay and delivery checks are commands.** A gate that ships a `check` ships
 executable text. Anyone who can write a gate can propose a command that a later
@@ -168,8 +173,12 @@ decay, option detail, reasons). Readers print ledger records from a copy in
 which those characters and every line break are visible escapes, so rows
 written earlier or by a foreign writer stay inert, and every command but
 `export` and `verify-export`, whose bytes are evidence, escapes any control but
-line feed and tab on stdout and stderr. Other non-ASCII text is shown as
-written.
+line feed and tab on stdout and stderr. Error sentences, which quote bound paths
+and commands, are printed with every line break escaped, and so are the
+commands `revise-check` echoes: a bound path carrying a line break once printed
+a fake ruling line in `doctor` and the `decide` refusal after the file was gone
+(re-review R6). New bound paths may not carry controls or line breaks at all.
+Other non-ASCII text is shown as written.
 
 *Where this becomes remote code execution.* Everything above holds only while a
 gate can be written solely by a process already running as this user — writing a
