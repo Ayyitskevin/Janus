@@ -244,6 +244,37 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _HEX_PREFIX = re.compile(r"[0-9a-fA-F]{4,64}")
 
 
+def _git_environment() -> dict[str, str]:
+    """The caller's environment without GIT_*, and with replace objects off.
+
+    A GIT_DIR, GIT_OBJECT_DIRECTORY or GIT_ALTERNATE_OBJECT_DIRECTORIES left in
+    the caller's environment overrides `git -C <repo>`: a gate naming one
+    repository bound a commit from another. GIT_REPLACE_REF_BASE moved the
+    replace namespace. None of them are Janus's to inherit.
+    """
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    env["GIT_NO_REPLACE_OBJECTS"] = "1"
+    return env
+
+
+def _git(repo: Path, *argv: str) -> subprocess.CompletedProcess:
+    try:
+        return subprocess.run(
+            ["git", "-C", str(repo), *argv],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=_git_environment(),
+        )
+    except subprocess.TimeoutExpired as e:
+        raise GitUnavailableError(f"git did not answer within 30s in {_inert(repo)}") from e
+    except OSError as e:
+        # A missing git reached the caller as a FileNotFoundError traceback
+        # (independent review L4); `show` must read CANNOT VERIFY instead.
+        detail = e.strerror or type(e).__name__
+        raise GitUnavailableError(f"could not run git ({detail})") from e
+
+
 def git_commit_sha(repo: str | Path, rev: str) -> str:
     """The full commit id a revision names right now, or a JanusError.
 
@@ -252,23 +283,24 @@ def git_commit_sha(repo: str | Path, rev: str) -> str:
     Without them `rev-parse` echoes an unknown option such as `--git-dir^{commit}`
     and exits 0, so a gate bound the digest of that text, not of a commit. The
     answer must also be a full hex object id, so nothing else is ever bound.
+
+    A repository with replace refs is refused. `git replace` makes `git show
+    <commit>` display another object's bytes, so the human reviewed one tree
+    while the bound commit, in any clone without the ref, holds another
+    (re-review R4). Janus reads with replace objects off, and will not bind or
+    verify while a ref under refs/replace/ exists.
     """
     repo = Path(repo).expanduser()
-    try:
-        p = subprocess.run(
-            ["git", "-C", str(repo), "rev-parse", "--verify", "--quiet",
-             "--end-of-options", f"{rev}^{{commit}}"],
-            capture_output=True,
-            text=True,
-            timeout=30,
+    replaced = _git(repo, "for-each-ref", "--format=%(refname)", "refs/replace/")
+    if replaced.returncode == 0 and replaced.stdout.strip():
+        raise JanusError(
+            f"{_inert(repo)} has replace refs (git replace), so `git show` there can "
+            "display bytes other than the commit holds. Janus binds and verifies a "
+            "commit only where none exist: remove them with `git replace -d`, or use "
+            "a clone without them"
         )
-    except subprocess.TimeoutExpired as e:
-        raise GitUnavailableError(f"git did not answer within 30s in {repo}") from e
-    except OSError as e:
-        # A missing git reached the caller as a FileNotFoundError traceback
-        # (independent review L4); `show` must read CANNOT VERIFY instead.
-        detail = e.strerror or type(e).__name__
-        raise GitUnavailableError(f"could not run git ({detail})") from e
+    p = _git(repo, "rev-parse", "--verify", "--quiet", "--end-of-options",
+             f"{rev}^{{commit}}")
     sha = p.stdout.strip()
     if p.returncode != 0 or not _GIT_OBJECT_ID.fullmatch(sha):
         raise JanusError(f"git could not resolve {rev!r} to a commit in {repo}")
@@ -1259,6 +1291,42 @@ def foreign_key_findings(conn: sqlite3.Connection) -> list[str]:
     ]
 
 
+def schema_findings(conn: sqlite3.Connection) -> list[str]:
+    """Tables that differ from the packaged migrations', and file damage.
+
+    A renamed column, a dropped constraint or a rebuilt table passed `doctor`,
+    and `show` then crashed with a KeyError (re-review L3). The expected
+    definitions come from applying the packaged migrations to an empty
+    in-memory database, compared as SQL, as triggers are.
+    """
+    findings = []
+    damage = [row[0] for row in conn.execute("PRAGMA quick_check")]
+    if damage != ["ok"]:
+        findings.append("SQLite's quick_check reports damage: "
+                        + _inert("; ".join(damage[:3])))
+    tables = ("SELECT name, sql FROM sqlite_master WHERE type = 'table'"
+              " AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'")
+    reference = sqlite3.connect(":memory:")
+    reference.row_factory = sqlite3.Row
+    try:
+        migrate(reference)
+        expected = {r["name"]: _normalized_sql(r["sql"]) for r in reference.execute(tables)}
+    finally:
+        reference.close()
+    present = {r["name"]: _normalized_sql(r["sql"] or "") for r in conn.execute(tables)}
+    findings += [f"table {name} is missing" for name in sorted(set(expected) - set(present))]
+    findings += [
+        f"table {name} differs from the packaged migrations"
+        for name in sorted(set(expected) & set(present))
+        if expected[name] != present[name]
+    ]
+    findings += [
+        f"table {_inert(name)} is not created by any applied migration"
+        for name in sorted(set(present) - set(expected))
+    ]
+    return findings
+
+
 def closing_disagreement(
     terminal: tuple[str, str, str] | None,
     events: Iterable[tuple[str, str, str | None]],
@@ -1870,6 +1938,15 @@ def close_gate(
     feedback = _feedback_values(reason_codes, counterfactual)
     if feedback is not None and state not in RULED_STATES:
         raise JanusError("decision feedback belongs only to approved or refused rulings")
+    if feedback is not None and relaying_seat(actor):
+        # Feedback labels operator behaviour, and only a human ruling does;
+        # a relayed ruling is never learned from, so its feedback would be
+        # recorded for nothing (re-review L1). Migration 0011 refuses it too.
+        raise JanusError(
+            f"decision feedback labels a human ruling, and this one is relayed by seat "
+            f"{_inert(relaying_seat(actor))}, so nothing would ever learn from it. Rule "
+            f"without --reason-code and --counterfactual. Gate {gate_id} remains open."
+        )
     contexts = gate["decision_contexts"]
     if feedback is not None and not contexts:
         raise JanusError(

@@ -267,7 +267,12 @@ the raiser in the raise transaction; it is re-resolved through the same
 `--end-of-options` path, displayed escaped, and never used to identify the
 bound bytes. A branch that moved after binding is reported as moved, not as
 drift: the bound commit is unchanged, and the consumer must act on that commit,
-not on the branch name.
+not on the branch name. Janus runs git without the caller's `GIT_*` variables
+and with replace objects off: a `GIT_DIR` left in the environment once made a
+gate naming one repository bind a commit from another. It refuses to bind or
+verify a commit in a repository that has replace refs, because `git replace`
+makes `git show <commit>` display another object's bytes, so the human would
+review one tree while the bound commit holds another (re-review R4).
 
 **Unaccountable decision-making.** ADR 0006 permits a progression toward
 delegated machine verdicts, which creates the project's sharpest new threat: a
@@ -311,7 +316,12 @@ after any terminal event. The v1 context accepts closed categorical facts and
 short evidence references, not raw evidence, executable checks, artifacts, or
 credentials. Feedback is written atomically with the human ruling and binds the
 latest earlier context digest; existing rulings cannot be backfilled as though
-their facts were captured prospectively.
+their facts were captured prospectively. Until migration 0011 that held only for
+Janus's own writer: a raw insert after the ruling, citing an older context, was
+accepted, and feedback was recorded for relayed rulings, which never label
+anything (re-review L1). Now the ledger refuses feedback that does not directly
+follow its gate's closing event on the connection that wrote it, cites anything
+but the latest context, or belongs to a ruling relayed by a seat.
 
 **Delegation replay and drift.** A once-valid delegation can expire, be revoked,
 or refer to different policy bytes. Every delegated verdict binds the exact

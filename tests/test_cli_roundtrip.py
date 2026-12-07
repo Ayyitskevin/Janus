@@ -35,14 +35,13 @@ def test_installed_cli_preserves_the_evidence_not_authority_boundary(tmp_path: P
     env.update({"HOME": str(tmp_path), "USER": "tester", "PYTHONNOUSERSITE": "1"})
     env.pop("PYTHONPATH", None)
 
-    def run(*args: str) -> str:
+    def run(*args: str, seat: str | None = "codex") -> str:
         result = subprocess.run(
             [
                 str(executable),
                 "--db",
                 str(db),
-                "--seat",
-                "codex",
+                *(("--seat", seat) if seat else ()),
                 *args,
             ],
             capture_output=True,
@@ -123,10 +122,12 @@ def test_installed_cli_preserves_the_evidence_not_authority_boundary(tmp_path: P
         "tests.pass",
         "--counterfactual",
         "A failed required check would change this decision.",
+        # The human rules, not a seat: feedback labels a human ruling, and the
+        # ledger refuses it on a relayed one (re-review L1, migration 0011).
+        seat=None,
     )
-    # Recorded under --seat codex, so the ruling is relayed, never a human label.
-    assert "This records a ruling relayed by seat codex" in ruled
-    assert "It grants nothing" in ruled and "a human ruled" not in ruled
+    assert "This records that a human ruled" in ruled
+    assert "It grants nothing" in ruled and "relayed by seat" not in ruled
     assert "ruled on bytes @" in ruled
     assert not marker.exists(), "recording a ruling executed stored command text"
 
