@@ -349,8 +349,18 @@ def test_unmeasured_delivery_marks_bindings_that_no_longer_hold(tmp_path, capsys
         path.write_bytes(b"v1")
     ids = {}
     for name, path in (("drifted", drifted), ("gone", gone), ("intact", intact)):
-        ids[name] = _raise(db, capsys, "--bind-kind", "file", "--bind", str(path),
-                           question=f"Apply {name}?")
+        if path is gone:
+            # raise now refuses a bound path carrying controls (re-review R6);
+            # this is one an earlier Janus stored, which readers still escape.
+            with closing(core.connect(db)) as conn:
+                ids[name] = core.raise_gate(
+                    conn, question=f"Apply {name}?", kind="authority",
+                    decay="the branch diverges", consumer="tester: merges on approve",
+                    actor="tester", binding=core.Binding(
+                        "file", str(path), hashlib.sha256(b"v1").hexdigest()))
+        else:
+            ids[name] = _raise(db, capsys, "--bind-kind", "file", "--bind", str(path),
+                               question=f"Apply {name}?")
         assert _run(db, capsys, "decide", ids[name], "--approve", "--reason", "v1")[0] == 0
     drifted.write_bytes(b"v2")
     gone.unlink()

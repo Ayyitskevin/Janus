@@ -1963,8 +1963,8 @@ def cmd_revise_check(a, conn) -> int:
     g = core.revise_check(conn, a.gate_id, a.kind, a.command,
                           core.seat_actor(a.seat), a.reason)
     print(f"{a.gate_id}: {a.kind} check revised (by {_shown(core.seat_actor(a.seat))})")
-    print(f"  now: {g[f'effective_{a.kind}_check']}")
-    print(f"  was: {prior or '(none — this gate had no check)'}")
+    print(f"  now: {_shown(g[f'effective_{a.kind}_check'])}")
+    print(f"  was: {_shown(prior) if prior else '(none — this gate had no check)'}")
     print("  Nothing was overwritten. The original stays on the gate, this "
           "revision is a new row,\n  and `janus show` prints both. A revision "
           "changes no state and touches no ruling.")
@@ -2076,6 +2076,12 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
     problems += len(closing_findings)
     if not closing_findings:
         print("closings    every terminal row matches its closing audit event")
+    reference_findings = core.foreign_key_findings(conn)
+    for finding in reference_findings:
+        print(f"references  FAILED — {finding}")
+    problems += len(reference_findings)
+    if not reference_findings:
+        print("references  every row points at a gate the ledger holds")
     open_gates = core.list_gates(conn, state="open")
     print(f"open gates  {len(open_gates)}")
     drifted = 0
@@ -2106,7 +2112,7 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
                 # the first was counted, so a binding Janus cannot read at all
                 # produced no doctor line — indistinguishable from a clean one.
                 unverifiable += 1
-                print(f"unverifiable {g['id']} ({g['state']}) — {sentence}")
+                print(f"unverifiable {g['id']} ({g['state']}) — {_shown(sentence)}")
     if drifted:
         print(f"drift       {drifted} actionable gate(s) bound to changed artifacts")
     if unverifiable:
@@ -2524,7 +2530,9 @@ def _run(args) -> int:
         busy = _ledger_busy(e)
         if busy is not None:
             return _report_busy(args, busy)
-        print(f"janus: {e}", file=sys.stderr)
+        # Refusals quote ledger text (paths, commands, ids), and no message is
+        # meant to span lines, so the whole sentence is printed inert (R6).
+        print(f"janus: {_shown(e)}", file=sys.stderr)
         return 2
     except sqlite3.Error as e:
         # A busy or damaged ledger is an answer, not a crash (review L4).

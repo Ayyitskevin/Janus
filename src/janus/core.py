@@ -220,17 +220,22 @@ def digest_file(path: str | Path) -> str:
     # The messages here and in `git_commit_sha` describe the read, not its
     # purpose: the same read serves raise ("cannot bind"), `show` and `decide`
     # ("CANNOT VERIFY"), so `resolve_binding` adds its own prefix.
+    #
+    # Every read, the is_file() check included, sits inside the try: an
+    # over-long path or an unreadable directory raised OSError from is_file()
+    # and crashed raise, show, decide and doctor with a traceback (re-review
+    # R13). The path is ledger text, so it is quoted inert (R6).
     p = Path(path).expanduser()
-    if not p.is_file():
-        raise JanusError(f"{p} is not a readable file")
     h = hashlib.sha256()
     try:
+        if not p.is_file():
+            raise JanusError(f"{_inert(p)} is not a readable file")
         with p.open("rb") as fh:
             for chunk in iter(lambda: fh.read(65536), b""):
                 h.update(chunk)
     except OSError as e:
         detail = e.strerror or type(e).__name__
-        raise JanusError(f"{p} is not readable ({detail})") from e
+        raise JanusError(f"{_inert(p)} is not readable ({detail})") from e
     return h.hexdigest()
 
 
@@ -296,6 +301,12 @@ def resolve_binding(kind: str | None, locator: str | None) -> Binding | None:
         return None
     if kind is None or locator is None:
         raise JanusError("a binding needs both --bind-kind and --bind (or neither)")
+    if kind in ("file", "git"):
+        # A bound path is ledger text that show, doctor and every refusal
+        # quote. A line break in it printed a fake ruling line once the file
+        # was gone (re-review R6); readers escape, and new paths are refused.
+        refuse_control_text("binding path", locator.rsplit("@", 1)[0]
+                            if kind == "git" and "@" in locator else locator)
     if kind == "file":
         # ABSOLUTE, resolved at raise time. A relative locator is meaningless to
         # every reader but the one process that raised the gate: the first gate
@@ -1081,9 +1092,54 @@ _TRIGGER_STATEMENT = re.compile(
 )
 
 
+_SQL_QUOTES = {"'": "'", '"': '"', "`": "`", "[": "]"}
+
+
 def _normalized_sql(sql: str) -> str:
-    without_comments = re.sub(r"--[^\n]*", " ", sql)
-    return " ".join(without_comments.split()).rstrip(";").strip()
+    """SQL with comments removed and whitespace collapsed, literals untouched.
+
+    It reads the text as SQLite's tokenizer does: a quoted string or
+    identifier is copied whole, and only `--` and `/* */` outside one is a
+    comment. Stripping `--` to the end of the line wherever it appeared also
+    ate code after a `--` inside a string literal, so a guard rewritten never
+    to fire normalized to its packaged text and `doctor` reported the
+    triggers matching (re-review R3).
+    """
+    out: list[str] = []
+
+    def space() -> None:
+        if out and out[-1] != " ":
+            out.append(" ")
+
+    i, n = 0, len(sql)
+    while i < n:
+        ch = sql[i]
+        if ch in _SQL_QUOTES:
+            close, j = _SQL_QUOTES[ch], i + 1
+            while j < n:
+                if sql[j] == close:
+                    if close != "]" and sql.startswith(close * 2, j):
+                        j += 2  # a doubled quote is part of the literal
+                        continue
+                    break
+                j += 1
+            out.append(sql[i:j + 1])
+            i = j + 1
+        elif sql.startswith("--", i):
+            end = sql.find("\n", i)
+            i = n if end < 0 else end
+            space()
+        elif sql.startswith("/*", i):
+            end = sql.find("*/", i + 2)
+            i = n if end < 0 else end + 2
+            space()
+        elif ch.isspace():
+            space()
+            i += 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out).strip().rstrip(";").strip()
 
 
 def expected_triggers() -> dict[str, str]:
@@ -1183,6 +1239,24 @@ def rowid_findings(conn: sqlite3.Connection) -> list[str]:
             findings.append(f"{table} holds {count} row(s) below rowid 1, which no Janus "
                             "writer stores")
     return findings
+
+
+def foreign_key_findings(conn: sqlite3.Connection) -> list[str]:
+    """Rows that point at a gate the ledger does not hold.
+
+    Janus has enforced foreign keys on every write since its first release,
+    so only another writer, with foreign keys off, can leave one: a decoy
+    ruling, option, observation or check for a gate that never existed.
+    """
+    counts: dict[tuple[str, str], int] = {}
+    for row in conn.execute("PRAGMA foreign_key_check"):
+        key = (row[0], row[2])
+        counts[key] = counts.get(key, 0) + 1
+    return [
+        f"{table} holds {count} row(s) pointing at a missing {parent} row, which no "
+        "Janus writer leaves"
+        for (table, parent), count in sorted(counts.items())
+    ]
 
 
 def closing_disagreement(
