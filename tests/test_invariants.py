@@ -1065,9 +1065,12 @@ def test_database_refuses_a_second_feedback_record_for_one_ruling(conn):
         "counterfactual": None,
     }
 
+    # 0004 refuses a second record; since 0011 the ledger refuses it first for
+    # not following the ruling directly. Either refusal keeps the label single.
     with pytest.raises(
         sqlite3.IntegrityError,
-        match="^janus: a human ruling has one decision feedback record$",
+        match="^janus: (a human ruling has one decision feedback record"
+              "|decision feedback is written with its ruling, never afterwards)$",
     ):
         conn.execute(
             "INSERT INTO audit_events (at, actor, verb, gate_id, detail) "

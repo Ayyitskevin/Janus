@@ -2082,6 +2082,25 @@ def cmd_doctor(a, conn, *, open_blocker: str | None = None) -> int:
     problems += len(reference_findings)
     if not reference_findings:
         print("references  every row points at a gate the ledger holds")
+    # A renamed column or a malformed value passed every check above, then
+    # crashed `show`, `board` and `stats` and broke `export` (re-review L3).
+    schema_findings = core.schema_findings(conn)
+    for finding in schema_findings:
+        print(f"schema      FAILED — {finding}")
+    problems += len(schema_findings)
+    if not schema_findings:
+        print("schema      every table matches the packaged migrations")
+    if storage_findings or schema_findings:
+        print("rows        not checked: fix the storage and schema findings first")
+    else:
+        try:
+            stable_export.export_gates(a.db)
+        except JanusError as e:
+            problems += 1
+            print(f"rows        FAILED — the exporter refuses this ledger: {_shown(e)}. "
+                  "It stops at the first such row; run doctor again once it is fixed")
+        else:
+            print("rows        every record passes the exporter's validation")
     open_gates = core.list_gates(conn, state="open")
     print(f"open gates  {len(open_gates)}")
     drifted = 0
@@ -2289,7 +2308,8 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument(
         "--reason-code",
         action="append",
-        help="stable lowercase policy reason; repeatable; requires pre-ruling context",
+        help="stable lowercase policy reason; repeatable; requires pre-ruling context, "
+             "and a human ruling: a ruling relayed by a seat takes no feedback",
     )
     d.add_argument(
         "--counterfactual",
@@ -2549,6 +2569,20 @@ def _run(args) -> int:
             return 2
         advice = _before_retrying(args) or "Run `janus doctor` to check the ledger."
         print(f"janus: the ledger could not complete this command: {detail}. {advice}",
+              file=sys.stderr)
+        return 2
+    except UnicodeError as e:
+        # A UnicodeError is a ValueError, but it is about this command's own
+        # text (an argument that is not valid UTF-8), not about the ledger.
+        print(f"janus: text in this command is not valid UTF-8 ({_shown(e.reason)}); "
+              "nothing was recorded.", file=sys.stderr)
+        return 2
+    except (KeyError, ValueError) as e:
+        # A row no Janus writer produced (a malformed timestamp, a renamed
+        # column) crashed `board`, `stats` and `show` with a traceback
+        # (re-review L3). It is an answer about the ledger, not a crash.
+        print(f"janus: a ledger row is malformed and this command cannot read it "
+              f"({type(e).__name__}: {_shown(e)}). Run `janus doctor` to find it.",
               file=sys.stderr)
         return 2
     except BrokenPipeError:
