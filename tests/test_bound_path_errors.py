@@ -62,13 +62,19 @@ def test_an_over_long_bind_path_is_refused_with_a_sentence(tmp_path):
     result = _janus(tmp_path / "ledger.db", "raise", "Ship it?", "--kind", "authority",
                     "--decay", "x", "--consumer", "ci", "--bind-kind", "file", "--bind", LONG)
     assert result.returncode == 2
-    assert "cannot bind:" in result.stderr and "File name too long" in result.stderr
-    assert "Traceback" not in result.stderr
+    assert "Traceback" not in result.stderr, result.stderr
+    # Python 3.11 raises ENAMETOOLONG from is_file(); 3.14 returns False.
+    assert "cannot bind:" in result.stderr
+    assert ("File name too long" in result.stderr
+            or "is not a readable file" in result.stderr), result.stderr
 
 
-@pytest.mark.parametrize("argv", [("show",), ("decide", "--approve", "--reason", "ok"),
-                                  ("doctor",)], ids=["show", "decide", "doctor"])
-def test_an_over_long_bound_path_cannot_crash_a_reader(tmp_path, argv):
+@pytest.mark.parametrize("argv,said", [
+    (("show",), "CANNOT VERIFY"),
+    (("decide", "--approve", "--reason", "ok"), "CANNOT VERIFY"),
+    (("doctor",), "unverifiable gbadc0ffee02"),
+], ids=["show", "decide", "doctor"])
+def test_an_over_long_bound_path_cannot_crash_a_reader(tmp_path, argv, said):
     db = tmp_path / "ledger.db"
     gid = _bound_gate(db, LONG)
     args = argv if argv == ("doctor",) else (argv[0], gid, *argv[1:])
@@ -76,7 +82,7 @@ def test_an_over_long_bound_path_cannot_crash_a_reader(tmp_path, argv):
     result = _janus(db, *args)
 
     assert "Traceback" not in result.stderr, result.stderr
-    assert "File name too long" in result.stdout + result.stderr
+    assert said in result.stdout + result.stderr
 
 
 def test_an_unreadable_directory_is_a_sentence(tmp_path, monkeypatch):
